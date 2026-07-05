@@ -174,6 +174,99 @@ Validate with `verify-filter-test-coverage.py --phase ${PHASE_NUMBER}`.
                           expect(errs.length).toBe(0)
    ```
 
+5a. **B106 v4.70.0 — pre-UAT FE form-submit coverage (per lifecycle step):**
+
+   When a step in LIFECYCLE-SPECS.json carries `network_assertion`, emit:
+   ```typescript
+   const respPromise = page.waitForResponse(r =>
+     r.url().includes('<endpoint_path>') &&
+     r.request().method() === '<endpoint_method>',
+     { timeout: 10000 });
+   await page.getByRole('button', { name: /submit|save|create|approve/i }).click();
+   const resp = await respPromise;
+   if (resp.status() >= 400) {
+     // 4xx/5xx MUST render an error toast — closes "form 4xx silently swallowed"
+     await expect(page.locator('[role=alert], [data-testid*=error], .error-banner, .form-error')).toBeVisible();
+   }
+   expect(resp.status()).toBeLessThan(400);
+   ```
+
+   When a step carries `success_assertion` with `expect_navigation_to` non-null:
+   ```typescript
+   await page.waitForURL(new RegExp('<expect_navigation_to>'), { timeout: 5000 });
+   await expect(page).toHaveURL(new RegExp('<expect_navigation_to>'));
+   ```
+
+   When `success_assertion` is set without navigation (success message path):
+   ```typescript
+   await expect(
+     page.locator('[role=status], [data-testid*=success], .success-banner, .toast-success')
+   ).toBeVisible({ timeout: 5000 });
+   ```
+
+   Pre-B106 codegen only emitted Layer 1 happy-path toast; it missed 4xx
+   error-banner detection + redirect + post-submit success-feedback. Top
+   50% of UAT bugs were in those exact paths. The validator
+   `verify-fe-form-submit-coverage.py` BLOCKS at `/vg:test` STEP 3.5
+   when any mutation goal's generated spec lacks these assertions.
+
+5d. **B109 v4.71.2 — visual fidelity (per `visual_assertion` step field):**
+
+   When a step has `visual_assertion`, emit Playwright screenshot
+   baseline assertion. Disable animations + bound diff threshold so
+   diffs are reproducible:
+   ```typescript
+   await expect(page).toHaveScreenshot(
+     '<snapshot_name>.png',
+     {
+       maxDiffPixelRatio: 0.02,
+       threshold: 0.2,
+       fullPage: <visual_assertion.fullPage>,
+       animations: 'disabled',
+     }
+   );
+   ```
+   On first run Playwright generates baseline under `*-snapshots/`.
+   Commit baselines + run again to verify drift. Validator
+   `verify-visual-fidelity-coverage.py` BLOCKS when goal has
+   `visual_assertion` metadata but spec lacks `toHaveScreenshot()`.
+
+5c. **B111 v4.71.1 — role-swap (per `role_swap_assertion` step field):**
+
+   When a step has `role_swap_assertion`, the spec MUST swap actor context
+   before performing the action. Preferred form:
+   ```typescript
+   import { loginAs, contextFor } from './utils/auth';
+   // Stage assigned to actor 'approver':
+   const approverCtx = await browser.newContext();
+   const approverPage = await approverCtx.newPage();
+   await loginAs(approverPage, 'approver');
+   await approverPage.goto('/admin/topups/pending');
+   await approverPage.getByRole('button', { name: 'Approve' }).click();
+   ```
+   Acceptable: single-context with logout+login between actors.
+   Validator `verify-role-swap-coverage.py` BLOCKS when multi-actor goal
+   spec has no `newContext()` / `loginAs(<actor>)` / `contextFor(<actor>)`.
+
+5b. **B110 v4.71.0 — a11y assertion (per `a11y_assertion` step field):**
+
+   When a step in LIFECYCLE-SPECS.json carries `a11y_assertion`, emit:
+   ```typescript
+   import { AxeBuilder } from '@axe-core/playwright';
+   // ... after page render / interaction:
+   const results = await new AxeBuilder({ page })
+     .include(['main', '[role=main]', 'form', '[role=dialog]'])
+     .analyze();
+   const critical = results.violations.filter(
+     v => v.impact === 'critical' || v.impact === 'serious'
+   );
+   expect(critical).toEqual([]);
+   ```
+
+   Optional per-app `axe-allowlist.json` skips known-issue rules.
+   Validator `verify-a11y-coverage.py` BLOCKS when goal has
+   `a11y_assertion` metadata but spec lacks axe import / scan / assertion.
+
 6. **Env var credentials** — never hardcode emails/passwords. Use
    `{ROLE_UPPER}_EMAIL`, `{ROLE_UPPER}_PASSWORD`, `{ROLE_UPPER}_DOMAIN`.
 
