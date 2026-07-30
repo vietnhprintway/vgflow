@@ -213,15 +213,20 @@ def collect_files(root: Path) -> list[Path]:
                  "target", "vendor", ".planning", ".vg",
                  "storybook-static"}
     files: list[Path] = []
-    for p in root.rglob("*"):
-        if not p.is_file():
-            continue
-        # Fast skip — avoid descending into huge dirs
-        if any(part in skip_dirs for part in p.parts):
-            continue
-        if p.suffix.lower() not in extensions:
-            continue
-        files.append(p)
+    # Perf fix (dogfood 2026-07-30, PrintwayV3 /vg:test 4.12): rglob("*")
+    # ENUMERATES the entire tree (node_modules, .git objects, build output)
+    # BEFORE the "fast skip" filter ran — on a pnpm monorepo that is millions
+    # of dirents and blew the orchestrator's 60s validator timeout 3 runs in a
+    # row (fails=3, UNQUARANTINABLE → run-complete deadlock). os.walk prunes
+    # skip_dirs in-place so the walker never descends into them.
+    import os
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in skip_dirs]
+        for name in filenames:
+            fp = Path(dirpath) / name
+            if fp.suffix.lower() not in extensions:
+                continue
+            files.append(fp)
     return files
 
 
@@ -234,7 +239,25 @@ def main() -> None:
 
     out = Output(validator="verify-no-no-verify")
     with timer(out):
-        candidates = collect_files(REPO_ROOT)
+        # Perf fix pt.2 (dogfood 2026-07-30): even the pruned walk + content
+        # scan is ~85s on a large monorepo — over the orchestrator's 60s
+        # validator cap. The flags we hunt are literal strings, so let
+        # `git grep -l` (C-speed, index-aware, .gitignore-aware) produce the
+        # candidate list and only run the Python context/allowlist analysis
+        # on those few files. Fallback: the full walk when git is unavailable.
+        candidates = None
+        try:
+            import subprocess as _sp
+            _r = _sp.run(
+                ["git", "grep", "-l", "-I", "-e", "--no-verify",
+                 "-e", "--no-gpg-sign", "-e", "commit.gpgsign=false", "--"],
+                cwd=REPO_ROOT, capture_output=True, text=True, timeout=30)
+            if _r.returncode in (0, 1):  # 1 = no matches
+                candidates = [REPO_ROOT / line for line in _r.stdout.splitlines() if line.strip()]
+        except Exception:
+            candidates = None
+        if candidates is None:
+            candidates = collect_files(REPO_ROOT)
 
         block_findings: list[dict] = []
         warn_findings: list[dict] = []
