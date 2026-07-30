@@ -75,8 +75,14 @@ def _find_narration_strings() -> Optional[Path]:
 
 
 def _find_template(name: str) -> Optional[Path]:
+    import os as _os
+    _vg_home = Path(_os.environ.get("VG_HOME", str(Path.home() / ".vgflow")))
     for c in (REPO_ROOT / ".claude" / "commands" / "vg" / "_shared" / "templates" / name,
-              REPO_ROOT / "commands" / "vg" / "_shared" / "templates" / name):
+              REPO_ROOT / "commands" / "vg" / "_shared" / "templates" / name,
+              # Global-only install (dogfound 2026-07-30 /vg:accept 4.12): the
+              # project vendors no commands/ tree — templates live in VG_HOME.
+              _vg_home / "commands" / "vg" / "_shared" / "templates" / name,
+              _vg_home / ".claude" / "commands" / "vg" / "_shared" / "templates" / name):
         if c.exists():
             return c
     return None
