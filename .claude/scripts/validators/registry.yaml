@@ -1207,3 +1207,103 @@ validators:
     runtime_target_ms: 400
     added_in: v2.48
     description: 'TEST-GOALS must declare goal_grounding ∈ {api, flow, presentation} per goal. Drives /vg:test verification strategy dispatch — different grounding = different proof shape (api → recipe_executor; flow → FLOW-runner walks checkpoints; presentation → screenshot diff + display-computation check). Pre-2026-05-01 phases get warn-mode with inferred grounding from surface/title heuristics. Override: --allow-grounding-gaps.'
+
+  # ──── Phase 7 vendor-portal Amendment #1 — SPA i18n provider invariant (2026-05-20) ────
+
+  - id: spa-i18n-provider
+    path: scripts/validators/verify-spa-i18n-provider.py
+    severity: warn
+    phases_active: [build, accept]
+    domain: artifact
+    runtime_target_ms: 300
+    added_in: v4.66.0
+    description: 'Every apps/*/src/main.tsx that calls createRoot().render() must wrap <App /> with <I18nextProvider> or <I18nProvider> (follows App-import one hop to handle wrapper-in-App.tsx style per Phase 6 merchant-v3 reference). Closes SPA i18n binding drift root cause: a portal SPA can ship without i18n binding and pass every accept gate because no validator catches the missing wrapper. Default severity=warn during initial rollout; flip to block once all portal SPAs wrap I18nextProvider. Override: --severity warn or skip flag.'
+
+  # ──── B112 v4.72.0 — residual UAT quality (copy + brand voice + UX naturalness) ────
+
+  - id: uat-residual-quality
+    path: scripts/validators/verify-uat-residual-quality.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: code
+    runtime_target_ms: 2000
+    added_in: v4.72.0
+    description: 'Last-mile checks for residual ~5% UAT bug class: copy-quality (placeholder leaks, TODO/FIXME/lorem ipsum, untranslated {{key}}, trailing whitespace), brand-voice (terminology drift vs .glossary.json), UX-flow naturalness (action-density per stage > threshold). Also emits CROSSAI-UX-REVIEW.md scaffold listing every goal flow for operator to paste into codex/gemini second-opinion. Severity warn; operator opts into block after glossary tuned.'
+
+  # ──── B109 v4.71.2 — visual fidelity (Playwright screenshot baseline) ────
+
+  - id: visual-fidelity-coverage
+    path: scripts/validators/verify-visual-fidelity-coverage.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: code
+    runtime_target_ms: 1500
+    added_in: v4.71.2
+    description: 'Verify generated Playwright specs include toHaveScreenshot() baseline assertion + maxDiffPixelRatio threshold for every goal with visual_assertion metadata (design_ref bound). Catches layout drift, padding crush, color rendering, font load failures, image broken — design-vs-impl bugs UAT catches today. Severity warn initially; operator commits baselines + flips to block.'
+
+  # ──── B111 v4.71.1 — role-swap multi-actor replay coverage ────
+
+  - id: role-swap-coverage
+    path: scripts/validators/verify-role-swap-coverage.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: code
+    runtime_target_ms: 1000
+    added_in: v4.71.1
+    description: 'Verify multi-actor goals have role-swap evidence in generated Playwright specs. Pre-B111 codegen ran whole spec as first actor only — role-B branches (admin approval, viewer 403, conditional visibility) never executed. Requires browser.newContext / loginAs(<actor>) / contextFor(<actor>) / logout+login per goal with role_swap_assertion metadata.'
+
+  # ──── B110 v4.71.0 — a11y axe-core coverage gate ────
+
+  - id: a11y-coverage
+    path: scripts/validators/verify-a11y-coverage.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: code
+    runtime_target_ms: 1500
+    added_in: v4.71.0
+    description: 'Verify generated Playwright specs include axe-core scan + critical/serious violation assertion for every goal with a11y_assertion metadata (B110). Closes UAT a11y bug class — missing ARIA labels, low color contrast, broken keyboard nav, form input not bound to label. Severity warn initially; operator flips to block once per-app axe-allowlist.json is tuned.'
+
+  # ──── B108 v4.70.2 — live route shape diff (Codex postmortem rec #3) ────
+
+  - id: fe-route-shape-live
+    path: scripts/validators/verify-fe-route-shape-live.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: runtime
+    runtime_target_ms: 30000
+    added_in: v4.70.2
+    description: 'Live runtime probe — issue safe GET per FE-consumed API route and diff response envelope keys vs FE-dereferenced field paths (response.data.foo, .rows[0].x, etc.). Closes 10-18% UAT bugs (empty dropdown, wrong envelope key, mongo `_id` vs pg `id`, `.rows` vs `.data` drift) that B95 static heuristic cannot catch. Requires --base-url to enable live probe; without it the scan records consumer surface only. Severity warn (advisory) by default. Operator runs with --base-url against dev/staging server.'
+
+  # ──── B106 v4.70.0 — pre-UAT FE form-submit coverage gate (UAT bug root-cause) ────
+
+  - id: fe-form-submit-coverage
+    path: scripts/validators/verify-fe-form-submit-coverage.py
+    severity: warn
+    phases_active: [test, accept]
+    domain: code
+    runtime_target_ms: 1500
+    added_in: v4.70.0
+    description: 'Verify generated Playwright specs cover FE form submission paths (response status, error toast, success message, redirect) for every mutation goal. Closes top 50% UAT bug classes — form 4xx silently swallowed, missing success message, broken redirect — before human UAT step. Reads LIFECYCLE-SPECS.json B106 network_assertion + success_assertion metadata and scans matching Playwright specs for page.waitForResponse + error-toast/success-toast/waitForURL coverage. Severity warn initially (advisory); flip to block once dogfood validates. Override: --severity warn (default) or --severity block when ready.'
+
+  # ──── B98 v4.69.1 — API-CONTRACTS filename Windows-safe gate (issue #204) ────
+
+  - id: api-contract-filenames
+    path: scripts/validators/verify-api-contract-filenames.py
+    severity: block
+    phases_active: [blueprint, accept]
+    domain: artifact
+    runtime_target_ms: 200
+    added_in: v4.69.1
+    description: 'Block API-CONTRACTS/ filenames containing Windows-reserved chars (`: < > " | ? *`). Pre-B98 vg-blueprint-contracts subagent preserved `:` from path params (`:id`) in filenames → Windows git clone fails under core.protectNTFS=true. Spec said strip path params but implementation drifted. Block at blueprint close + accept. --fix flag auto-renames via git mv (preserves history) or os.rename fallback.'
+
+  # ──── B95 v4.68.0 — FE-BE shape coherence static heuristic (issue #197 build-gate, partial) ────
+
+  - id: fe-be-shape-coherence
+    path: scripts/validators/verify-fe-be-shape-coherence.py
+    severity: warn
+    phases_active: [build]
+    domain: code
+    runtime_target_ms: 1500
+    added_in: v4.68.0
+    description: 'Detect FE-BE response shape drift via 3 static heuristics: H1 mixed `_id` vs `id` field access (mongo/pg drift); H2 mixed `.rows` vs `.data` envelope deref (flat vs nested); H3 useParams<{X}> name not matching route :param declaration. Closes issue #197 F-ROAM-01..06 class at build time (currently caught at post-test /vg:roam). Advisory only — runtime 1-GET-per-FE-route check (full build-gate) deferred to a future batch. Override: --severity warn (default) or --severity block when ready to enforce.'
+

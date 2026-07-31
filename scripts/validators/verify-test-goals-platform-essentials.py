@@ -245,6 +245,52 @@ def detect_categories(specs_text: str, context_text: str) -> set[str]:
 
 
 # ---------------------------------------------------------------------------
+# Per-phase waivers (dogfood 2026-07-31, phase 15 consolidation).
+# Mirrors verify-feature-chain-coverage.py `feature_chain_waiver`. The
+# platform registry assumes each detected category is a NEW CRUD-page/API
+# surface. Backend-consolidation / re-wire phases legitimately touch a
+# category's keywords (e.g. "list", "mutation", "auth") without introducing
+# that surface — the essentials then overfit. A phase declares in CONTEXT.md:
+#   platform_essentials_waiver[<category>]: <reason>              (whole category)
+#   platform_essentials_waiver[<category>.<essential>]: <reason> (one essential)
+#   platform_essentials_waiver: <reason>                          (global)
+# Honesty gate: reasons shorter than PLATFORM_WAIVER_MIN_REASON chars are
+# REJECTED (not applied) so an empty `waiver[x]:` can't blanket-skip.
+# ---------------------------------------------------------------------------
+
+PLATFORM_WAIVER_MIN_REASON = 12
+PLATFORM_WAIVER_RE = re.compile(
+    r"platform_essentials_waiver\[?([\w.\-]*)\]?\s*:\s*([^\n]+)"
+)
+
+
+def parse_platform_waivers(context_text):
+    """Return (waived_keys, rejected). waived_keys contains '*',
+    '<category>', or '<category>.<essential>'. rejected lists waiver lines
+    whose reason was too short to honor."""
+    waived = set()
+    rejected = []
+    for m in PLATFORM_WAIVER_RE.finditer(context_text):
+        key = m.group(1).strip() or "*"
+        reason = m.group(2).strip()
+        if len(reason) < PLATFORM_WAIVER_MIN_REASON:
+            rejected.append({
+                "type": "waiver-rejected",
+                "key": key,
+                "message": (
+                    "platform_essentials_waiver[" + key + "] reason too short ("
+                    + str(len(reason)) + " chars, min "
+                    + str(PLATFORM_WAIVER_MIN_REASON)
+                    + ") — NOT applied; essential still enforced."
+                ),
+            })
+            continue
+        waived.add(key)
+    return waived, rejected
+
+
+
+# ---------------------------------------------------------------------------
 # Parse TEST-GOALS.md to extract listed goals.
 # Format: numbered/bulleted goals with id `G-XX` + title.
 # ---------------------------------------------------------------------------
@@ -418,13 +464,29 @@ def main(argv: list[str]) -> int:
 
     detected = detect_categories(specs_text, context_text)
     goals = parse_goals(test_goals_text)
+    waived_keys, rejected_waivers = parse_platform_waivers(context_text)
+    global_waiver = "*" in waived_keys
 
     missing: list[dict[str, str]] = []
     covered: list[dict[str, str]] = []
+    waived_ev: list[dict[str, str]] = []
     for cat, items in essentials_map.items():
         if cat not in detected:
             continue
         for essential in items:
+            if global_waiver or cat in waived_keys or f"{cat}.{essential}" in waived_keys:
+                waived_ev.append({
+                    "type": "essential-waived",
+                    "category": cat,
+                    "essential": essential,
+                    "message": (
+                        f"Platform '{phase_platform}' category '{cat}' "
+                        f"essential '{essential}' WAIVED via CONTEXT.md "
+                        f"platform_essentials_waiver (phase does not introduce "
+                        f"this surface)."
+                    ),
+                })
+                continue
             gid = find_covering_goal(essential, goals)
             if gid is None:
                 missing.append({
@@ -453,16 +515,19 @@ def main(argv: list[str]) -> int:
                 })
 
     verdict = "PASS" if not missing else "BLOCK"
-    result = {
-        "validator": "test-goals-platform-essentials",
-        "verdict": verdict,
-        "evidence": missing or [{
+    _info_ev = list(waived_ev) + list(rejected_waivers)
+    if not missing and not _info_ev:
+        _info_ev = [{
             "type": "summary",
             "message": (
                 f"All {len(covered)} platform-mandatory essentials covered "
                 f"by goals."
             ),
-        }],
+        }]
+    result = {
+        "validator": "test-goals-platform-essentials",
+        "verdict": verdict,
+        "evidence": (missing + _info_ev) if missing else _info_ev,
         "duration_ms": int((time.monotonic() - started) * 1000),
         "cache_key": None,
         "stats": {

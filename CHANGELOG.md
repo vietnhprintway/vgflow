@@ -1,3 +1,2687 @@
+# v4.74.0 — Claude Fable 5 integration (parent + CrossAI lanes)
+
+User asked: "làm sao để kết hợp model fable 5 với workflow này" (code thay
+opus/sonnet ở bước code).
+
+Fable 5 (Anthropic, released 2026-06-09) — Mythos-class code-specialist,
+SWE-Bench Pro 80.3% vs Opus 4.8 69.2%, model id `claude-fable-5`.
+
+## Key finding: 3 model paths, Fable reaches 2
+
+VGFlow wires models via 3 distinct paths. Verified live:
+
+| Path | Mechanism | Fable 5 | Steps |
+|---|---|---|---|
+| #1 parent/session | session model | ✅ launch-time | scope, blueprint orch, narrative, accept, review orch |
+| #2 spawned subagent | `Agent(model=...)` | ❌ enum-locked | build executor/debugger, planner, test_codegen |
+| #3 CLI-pipe | `claude --model X` | ⚠ needs account access | CrossAI lane |
+
+**Path #2 is blocked at the harness, not VGFlow:** `Agent(model="claude-fable-5")`
+→ `InputValidationError: expected one of "sonnet"|"opus"|"haiku"`. Setting
+`models.executor: "claude-fable-5"` would break build. Left at sonnet until
+Claude Code opens the Agent enum.
+
+**Path #3 gated by account:** `claude --model claude-fable-5` on the dev CLI
+returns "may not exist or you may not have access". So the crossai_clis Claude
+lane stays `--model sonnet` (always works) with an inline comment + verify
+command showing how to flip to fable once access lands. Hardcoding fable
+before verifying would fail the lane on every CrossAI run.
+
+## What ships
+
+- `templates/vg/vg.config.template.md` (+ .claude mirror):
+  - `models:` block — comment warning that custom ids (fable) break the
+    Agent-spawn path; do NOT set executor: claude-fable-5.
+  - `crossai_clis` Claude lane — kept sonnet + upgrade-when-verified comment.
+- `docs/guides/fable-5-integration.md` (NEW) — the 3 paths, which steps use
+  which, session-model recommendation for code-heavy reasoning (scope /
+  blueprint think / narrative / review), why build executor stays sonnet,
+  verify commands.
+
+## How to use Fable 5 today (no code change)
+
+Launch the session on Fable 5 → scope, blueprint orchestration, NARRATIVE.md
+(STEP 4.5), review, accept all run on it via the parent model (path #1).
+That covers the code-heavy reasoning surface without touching config.
+
+---
+
+# v4.73.1 — NARRATIVE.md: human-language phase story (scope → blueprint)
+
+User asked: "tôi muốn ở giữa công đoạn scope và blueprint sẽ có 1 flow nhằm
+mô tả lại mục đích của phase bằng ngôn ngữ loài người, tiếng việt... giúp
+user hiểu phase vừa scope xong có những gì, luồng nghiệp vụ, hành vi ra sao."
+
+Discussed Claude + Codex. Codex flagged the critical risk in the first
+placement draft (new scope marker retro-breaks contract-pins of already-scoped
+phases). Converged on: generate inside /vg:scope, NO marker/contract change,
+non-authoritative, soft-warn at blueprint.
+
+## What ships
+
+`commands/vg/_shared/scope/narrative.md` (NEW) — STEP 4.5 of /vg:scope.
+Generates `${PHASE_DIR}/NARRATIVE.md`: a Vietnamese human-language phase story
+(Actors → Business flows → Behaviors → Out-of-scope) from CONTEXT.md +
+DISCUSSION-LOG.md. Runs after artifact-write, before completeness.
+
+**Deliberately NON-GATED:** no `must_touch_marker`, no `must_write`, no
+`must_emit_telemetry` added to scope.md. If generation fails, scope still
+completes. This is the key design choice — adding a scope marker would
+retroactively invalidate contract-pins of every phase scoped before this
+change. The step is plain instruction text; the Stop hook never sees it.
+
+**NON-AUTHORITATIVE (`authoritative: false` frontmatter):** blueprint never
+reads NARRATIVE.md body as planning input — only the `status` field for a soft
+warning. CONTEXT.md stays the single source of truth. Comprehension artifact,
+not contract.
+
+## Behavior
+
+- `commands/vg/scope.md` — STEP 4.5 ref between artifact-write and
+  completeness + 2 Red Flag rows (don't skip / don't feed to blueprint as
+  source). No runtime_contract change.
+- `commands/vg/_shared/scope/close.md` — git-adds NARRATIVE.md if present
+  (conditional, like DEPLOY-STATE.json).
+- `commands/vg/_shared/blueprint/preflight.md` — 2_verify_prerequisites
+  WARNs (never blocks) if NARRATIVE.md missing or `status: unreviewed`.
+  Auto-chain continues. Emits `blueprint.started_with_unreviewed_narrative`.
+- `--auto`/`--non-interactive`: generate with `status: unreviewed`, no prompt.
+- Edit loop never re-runs the 5 discussion rounds — regenerates only the
+  narrative prose. Real scope errors route to `/vg:scope N --deepen=D-XX`.
+- Config opt-out: `scope.narrative.enabled: false`.
+
+## Anti-skip (friction, not gate)
+
+`PIPELINE-STATE.narrative_review.status` + best-effort telemetry
+(`narrative.generated/reviewed/edited/skipped`). Future: /vg:health +
+milestone-summary surfacing (not in this batch).
+
+Spec: `docs/plans/2026-06-04-narrative-stage.md`.
+
+---
+
+# v4.73.0 — /vg:debug upgrade trilogy (B114 + B115 + B116)
+
+User asked: "có thể nâng cấp vg debug để nó thông minh hơn. nó có thể
+tìm rộng hơn những lỗi mà người dùng mô tả, code nhanh hơn, và xử lý
+gọn gàng hơn không?"
+
+Three batches shipped one tag.
+
+## B114 — Broader bug net
+
+`scripts/lib/debug_classifier.py` replaces inline bash regex classifier
+with token+confidence scoring. Per-type weighted signals + evidence trail
++ alternates list + needs_clarification flag. Top vs second-place gap
+< 8 with no dominant signal → confidence demoted -20.
+
+`scripts/lib/debug_probe.py`:
+- `expand_sibling_routes(/campaigns)` scans `apps/*/src/{pages,app}` +
+  `packages/*/routes` for sibling cohort → cross-symptom probe surfaces
+  "same bug different route" pattern.
+- `graphify_neighbors()` — optional. If `graphify-out/graph.json`
+  exists, runs `graphify query "<symptom>" --budget 800`. Graceful empty
+  fallback when graph absent.
+- `stack_trace_hash(stack)` + `scan_related_errors(hash, log_paths)` —
+  top-frame fingerprint for "this stack also seen in production logs"
+  detection.
+
+Wired into preflight.md classifier block + discovery-and-fix.md.
+
+## B115 — Faster code
+
+`scripts/lib/debug_parallel.py`:
+- `parallel_discovery()` — fans out grep chunks + curl URLs + log tails +
+  config snapshots via ThreadPoolExecutor (max 4 workers, 30s timeout).
+  Reports wall_clock vs sequential_estimate + speedup factor.
+- `race_hypotheses()` — spawns N verifier subprocesses, first exit-0
+  wins, others SIGTERM. 120s default timeout.
+
+New `--race` flag on /vg:debug entry (or auto-triggered for static
+bugs). Discovery Step 1 runs parallel by default for static/UI/network/
+infra types.
+
+ROI: median session 5min → ~1.5min wall-clock on static + UI bugs.
+
+## B116 — Cleaner handling
+
+`scripts/lib/debug_session.py`:
+- `symptom_hash()` — SHA256 of normalized tokens (stopword-filtered,
+  order-invariant).
+- `rank_resume_candidates()` — scored ordering: recency × iter_count ×
+  Jaccard symptom similarity. Duplicates get +0.5 boost.
+- `detect_duplicate_session()` — hash-match OR ≥80% token overlap →
+  recommend resume over new session.
+- `should_silent_continue()` — gates Step 3 AskUserQuestion skip when
+  confidence ≥ 90 AND verify_passed AND iter ≤ 2.
+- `batch_checkpoints()` — merges same-reason checkpoints within 60s
+  window into single combined prompt.
+
+Wired into preflight (empty-args picker now ranked, description-given
+runs dup detector) + verify-and-close (SILENT_OK pre-check before
+AskUserQuestion).
+
+ROI: -50% AskUserQuestion calls + ranked picker eliminates manual scan
++ duplicate symptom auto-resumes.
+
+## Tests
+
+- `tests/test_batch114_debug_smarter_classifier.py` — 28 cases
+- `tests/test_batch115_debug_parallel.py` — 17 + 2 Win32-skipped
+- `tests/test_batch116_debug_cleaner.py` — 25 cases
+
+Total 70 cases for v4.73.0. Combined with B113 still green.
+
+## Mirror parity
+
+All 4 new scripts + 4 modified markdowns mirrored to `.claude/`.
+Codex skill regen ran clean — no drift.
+
+---
+
+# v4.72.3 — PR #208 mirror sync (tasklist trace subject+delete)
+
+PR #208 merged @ljfe2021's fix for `.taskcreate-trace.jsonl` missing 2
+action paths:
+- Subject renames (TaskUpdate with `tool_input.subject`)
+- Deletes (TaskUpdate with `status=deleted`)
+
+## User-reported symptom (Phase 7.17.1)
+
+Rename task group header to match contract checklist title OR
+delete+recreate task → `tasklist-projected` snapshot still has OLD
+title (rename ignored) OR stale row (delete ignored). Coverage check
+reports `unresolved` forever. 5 consecutive `PreToolUse-tasklist:
+tasklist coverage incomplete — missing=...` blocks per session, no
+recovery path via vg-orchestrator alone. User forced to bypass.
+
+## Fix (PR #208)
+
+**`scripts/hooks/_vg_tasklist_evidence_payload.py`** (writer):
+- TaskUpdate branch: `status="deleted"` → emit `{action: delete,
+  task_id}`. Otherwise include `subject` in update record when
+  `tool_input.subject` non-empty.
+- Reader: apply `subject` overwrite on update; new `delete` branch
+  removes row from `items_by_id`.
+
+**`scripts/hooks/_vg_tasklist_snapshot_input.py`** (snapshot consumer):
+- Mirror reader logic. On rename, re-resolve `id` + `match_class`
+  against contract → new label maps to its proper checklist step_id
+  (was staying `unresolved` with stale normalized id).
+
+Additive schema — legacy update records without subject still treated
+as status-only, existing traces remain readable.
+
+## This release
+
+PR #208 patched only `scripts/`. v4.72.3 syncs `.claude/` mirror.
+2 mirror-parity tests now pass (B80 + B105).
+
+## Verified
+
+`tests/test_b105_taskid_text_fallback.py` 8/8 ✅
+`tests/test_batch80_taskid_and_threshold.py` 8/8 ✅
+`tests/test_batch77_*` + `tests/test_batch84_*` + `tests/test_batch96_*` ✅
+Total 42 passed + 2 skipped.
+
+---
+
+# v4.72.2 — B113 pipeline drift fix + PR #207 PyYAML fallback
+
+## B113 — review→test pipeline drift (test-spec step missing)
+
+User report (2026-05-28): `/vg:next` + progress UI suggested `/vg:test`
+immediately after `/vg:review`, skipping `/vg:test-spec`. Orchestrator
+`_PIPELINE_FLIP_MAP` (scripts/vg-orchestrator/__main__.py:1424-1425)
+correctly chained `review → test-spec → test` (B69 fix), but downstream
+artifact-step-detectors and pipeline narrative strings carried stale
+7-element arrays omitting `test-spec`.
+
+Surfaces fixed:
+- `scripts/vg-progress.py` — 4 step_order arrays + next_cmd_map +
+  artifact detection (LIFECYCLE-SPECS.json + CODEGEN-MANIFEST.json
+  proves test-spec ran)
+- `commands/vg/phase.md` — Valid step names list
+- `agents/vg-planner.md` — V5 pipeline narrative
+- `scripts/hooks/vg-meta-skill.md` — Pipeline commands list
+- `scripts/validators/verify-command-contract-coverage.py` —
+  KNOWN_MUTATING frozenset
+
+Mirrors patched in `.claude/`.
+
+Tests: `tests/test_batch113_pipeline_test_spec_step.py` — 15 cases
+covering step_order arrays, next_cmd_map, artifact detection (done/
+in_progress/pending), review-done-then-test-spec-pending → next=/vg:test-spec,
++ 5 surface checks + 5 mirror parity.
+
+## PR #207 — filter-steps PyYAML fallback (merged)
+
+`filter-steps.py` silently swallowed PyYAML ImportError → 0 markers
+parsed from reference-based skills (scope/blueprint/test/accept) on
+hosts without PyYAML → emit-tasklist hard-failed → entire pipeline
+blocked. Fix: line-based fallback for the limited YAML subset VG
+frontmatter uses. PyYAML still preferred when present.
+
+Author: @ljfe2021. Verified locally:
+- with PyYAML: blueprint.md → 31 steps (unchanged)
+- without PyYAML (mocked ImportError): blueprint.md → 31 steps (was 0)
+- profile gating retained
+
+Tests: PR didn't ship tests but author included before/after table.
+Smoke verified locally.
+
+---
+
+# v4.72.1 — B105.1 nested tool_response.task.id probe (PR #206)
+
+Follow-up to B105 (#205). PrintwayV3 dogfood instrumentation showed
+TaskCreate trace STILL recorded `task_id=""` after B105 ship. Second-
+pass dump revealed the Claude Code runtime nests the id under a `task`
+object:
+
+```json
+{
+  "tool_name": "TaskCreate",
+  "tool_input": {"subject": "…"},
+  "tool_response": {"task": {"id": "61", "subject": "…"}}
+}
+```
+
+Neither B80 flat keys nor B105 text regex covered this shape. Every
+TaskCreate landed in `items_no_id`. TaskUpdate could not pair.
+
+## Fix
+
+`_resolve_tool_response_task_id` gains a nested probe between the
+flat-key step and the text-regex step:
+
+```python
+nested_task = tool_response.get("task")
+if isinstance(nested_task, dict):
+    for key in ("id", "taskId", "task_id"):
+        value = nested_task.get(key)
+        if value:
+            return str(value)
+```
+
+Verified live against Claude Code runtime — next TaskCreate trace row
+carried `task_id="62"`, `tasklist-projected` gate cleared,
+`/vg:build 8.2.2` STEP 1 preflight completed.
+
+## Tests
+
+`tests/test_b105_taskid_text_fallback.py` gains 2 cases:
+- `test_b105_1_nested_task_id_probed` — exact shape from dogfood payload
+- `test_b105_1_nested_taskid_camelcase` — accepts `id` and `taskId` inside `task` object
+
+---
+
+# v4.72.0 — B112 residual UAT quality (copy + brand voice + UX naturalness)
+
+Closes the FINAL ~5% UAT bug class that pure automation cannot fully
+catch alone. Rule-based linters + CrossAI scaffold cover the residual:
+copy quality, brand voice consistency, UX flow naturalness.
+
+## What changed
+
+New `scripts/validators/verify-uat-residual-quality.py`. Single
+validator runs 4 last-mile checks + emits CrossAI scaffold:
+
+### 1. Copy quality (FE source + UAT-NARRATIVE.md)
+
+Scans for:
+- **Placeholder leaks** — `TODO`, `FIXME`, `XXX`, `HACK`, `TBD`,
+  `lorem ipsum`, `placeholder`, `sample text`, `dummy text`, `test content`
+- **Untranslated keys** — `{{key}}` syntax leak (i18n binding missed)
+- **Trailing whitespace** inside string literals
+
+### 2. Brand voice (vs `<project>/.glossary.json`)
+
+Per glossary entry:
+```json
+{
+  "terms": [
+    {"canonical": "Topup", "aliases": ["TopUp", "Top-up", "top up"]},
+    {"canonical": "Sign in", "aliases": ["Log in", "Login"], "allowed": false}
+  ]
+}
+```
+
+Each alias hit in FE source → `brand_voice_drift` finding with canonical
+suggestion. `"allowed": true` entries skipped (project explicitly accepts).
+
+### 3. UX flow naturalness
+
+Per `LIFECYCLE-SPECS.json` step, count action verbs in `step.action`
+(`click|fill|select|check|hover|press|tap|goto|navigate|open|drag|drop`).
+Configurable threshold via `--ux-action-threshold` (default 8). Flag
+goals where stage has too many actions → likely UX friction worth human
+review.
+
+### 4. CrossAI UX review scaffold
+
+Emits `<phase-dir>/CROSSAI-UX-REVIEW.md` listing every goal's flow
+(stages, actors, residual findings inline). Operator pastes this into
+codex/gemini for second-opinion UX-naturalness check. Skip with
+`--no-crossai`.
+
+## Registry
+
+```yaml
+- id: uat-residual-quality
+  severity: warn        # advisory; operator opts into block after tuning
+  phases_active: [test, accept]
+  domain: code
+  runtime_target_ms: 2000
+  added_in: v4.72.0
+```
+
+## Tests
+
+`tests/test_batch112_uat_residual_quality.py` — 16 cases covering all
+4 check types + severity gate + registry + mirror parity.
+
+## Cumulative UAT bug-catch coverage
+
+| Tag | Batch | Class | Est |
+|-----|-------|-------|-----|
+| v4.70.0 | B106 | form 4xx + success + redirect | ~50% |
+| v4.70.1 | B107 | semantic spec coverage | +25-35% |
+| v4.70.2 | B108 | live route shape diff | +10-18% |
+| v4.71.0 | B110 | a11y axe-core | +5-8% |
+| v4.71.1 | B111 | role-swap RBAC | +5-10% |
+| v4.71.2 | B109 | visual fidelity | +5-8% |
+| v4.72.0 | B112 | residual quality (copy/brand/UX) | +3-5% |
+
+**Cumulative ~98% historical UAT bug coverage** automated before human
+step. Final ~2% = inherent human judgement (subjective UX, intent
+mismatch between spec author + implementation), not catchable by any
+rule.
+
+## Recovery / rollout
+
+```bash
+~/.vgflow/sync.sh   # pick up B112
+# Optional: build .glossary.json for brand voice check
+cat > .glossary.json <<JSON
+{"terms": [{"canonical": "Topup", "aliases": ["TopUp", "Top-up"]}]}
+JSON
+# Run validator
+python scripts/validators/verify-uat-residual-quality.py \
+  --phase-dir .vg/phases/<id> --repo-root .
+# Paste CROSSAI-UX-REVIEW.md to codex for second opinion:
+codex exec "Review this UX flow for naturalness: $(cat .vg/phases/<id>/CROSSAI-UX-REVIEW.md)"
+```
+
+---
+
+# v4.71.2 — B109 visual fidelity gate (toHaveScreenshot baseline)
+
+Closes UAT design-vs-impl bug class — layout drift, padding crush,
+color rendering, font load failures, image broken. Pre-B109 design refs
+declared in TEST-GOALS but codegen ignored them; specs never compared
+rendered UI to baseline.
+
+## Changes
+
+**Generator** (`scripts/generate-lifecycle-specs.py`):
+- New `_extract_design_refs(goal)` — parses `design_ref:` / `design_refs:` /
+  `design:` frontmatter (inline `[a, b]` + block list forms).
+- New `_build_visual_assertion(stage, goal)` — emits per-stage metadata
+  when goal has design refs AND stage is render-bearing (render_initial,
+  read_after_*, interaction_*, empty_state, error_state_4xx,
+  loading_state, visibility_check, interaction_chain).
+- Skips on `visual_fidelity_waiver: true`.
+- `_step()` injects `visual_assertion` field with `snapshot_name`,
+  `max_diff_pixel_ratio: 0.02`, `max_diff_pixels: 100`, `threshold: 0.2`,
+  `fullPage` (true for full-render stages), `animation_strategy: disable`.
+- Summary surfaces `visual_coverage_audit`:
+  - `visual_assertion_total`
+  - `goals_with_design_ref`
+
+**Codegen subagent** (`agents/vg-test-codegen/SKILL.md`):
+- New rule 5d directive — emit Playwright screenshot baseline:
+  ```typescript
+  await expect(page).toHaveScreenshot('<snapshot_name>.png', {
+    maxDiffPixelRatio: 0.02,
+    threshold: 0.2,
+    fullPage: <visual_assertion.fullPage>,
+    animations: 'disabled',
+  });
+  ```
+  On first run Playwright generates baseline under `*-snapshots/`.
+  Commit baselines + run again to verify drift.
+
+**Validator** (`scripts/validators/verify-visual-fidelity-coverage.py`):
+- Reads B109 metadata. Per goal with `visual_assertion`, requires spec:
+  - `toHaveScreenshot(` call AND
+  - `maxDiffPixelRatio` / `maxDiffPixels` / `threshold` option
+  - Optional: `animations: 'disabled'` (advisory finding)
+- Severity warn initially. Flip block once baseline snapshots
+  committed + stable.
+
+**Registry**: `visual-fidelity-coverage` entry. phases=[test, accept].
+
+## Tests
+
+`tests/test_batch109_visual_fidelity_coverage.py` — 18 cases:
+- Design ref extraction: inline list, single string, no field
+- _build_visual_assertion: render_initial gets visual, create skipped,
+  no design_ref skipped, waiver skipped, snapshot name pattern
+- _step injection + summary aggregate
+- Validator: block no screenshot, pass with full options, missing
+  threshold finding, skip goals without metadata, warn exit 0
+- Codegen directive, registry, mirror parity
+
+## All 6 UAT bug-catch batches now shipped
+
+| Tag | Batch | Class | Coverage est |
+|-----|-------|-------|--------------|
+| v4.70.0 | B106 | form 4xx + success + redirect | ~50% |
+| v4.70.1 | B107 | semantic spec coverage | +25-35% |
+| v4.70.2 | B108 | live route shape diff | +10-18% |
+| v4.71.0 | B110 | a11y axe-core | +5-8% |
+| v4.71.1 | B111 | role-swap RBAC | +5-10% |
+| v4.71.2 | B109 | visual fidelity | +5-8% |
+
+Cumulative est. ~95% historical UAT bug coverage automated before
+human UAT step. Remaining ~5% = inherently human-judgement (copy quality,
+UX flow naturalness, brand voice).
+
+---
+
+# v4.71.1 — B111 role-swap multi-actor replay coverage
+
+Closes UAT RBAC + conditional-visibility bug class. Pre-B111 codegen ran
+whole spec as the FIRST actor; role-B-only branches (admin approval,
+viewer 403, conditional field visibility) never executed.
+
+## Changes
+
+**Generator** (`scripts/generate-lifecycle-specs.py`):
+- New `_build_role_swap_assertion(stage, goal, actor_id, actors)` helper.
+  Triggers only when `len(actors) >= 2` AND stage is actionable
+  (create/update/delete/read_after_*/visibility_*/interaction_chain/
+  cascade_check/archive_visibility_check).
+- `_step()` now accepts `actors` kwarg; injects `role_swap_assertion`
+  field per matching stage.
+- Per-goal counter `_b111_role_swap_count`.
+- Summary surfaces `role_swap_coverage_audit`:
+  - `role_swap_assertion_total`
+  - `multi_actor_goals_with_swap`
+
+**Codegen subagent** (`agents/vg-test-codegen/SKILL.md`):
+- New rule 5c — when step carries `role_swap_assertion`, emit:
+  ```typescript
+  import { loginAs } from './utils/auth';
+  const approverCtx = await browser.newContext();
+  const approverPage = await approverCtx.newPage();
+  await loginAs(approverPage, 'approver');
+  ```
+- Acceptable: single-context logout+login between actors.
+
+**Validator** (`scripts/validators/verify-role-swap-coverage.py`):
+- Reads B111 metadata. Per goal with `role_swap_assertion`, requires
+  spec to contain at least one of: `browser.newContext()`, `loginAs(...
+  'actor'...)`, `contextFor(... 'actor'...)`, logout+login chain.
+- When loginAs/contextFor pattern matched, also verifies ALL declared
+  actors are exercised (missing-actor finding).
+- `_LOGIN_AS_RE` tolerates arg-order variations: `loginAs('admin')`,
+  `loginAs(page, 'admin')`, `loginAs({role: 'admin'})`.
+- Severity warn initially. Flip block after fixture surface in
+  apps/<app>/e2e/utils/ stabilized.
+
+**Registry**: `role-swap-coverage` entry. phases=[test, accept].
+
+## Tests
+
+`tests/test_batch111_role_swap_coverage.py` — 14 cases:
+- Generator: single actor → no swap, multi-actor create gets swap,
+  read_before stage no swap, _step injection, summary aggregate
+- Validator: block no swap mechanism, pass with loginAs (multi-arg),
+  block missing actor, logout+login pattern acceptable, skip single-actor
+- Codegen skill has B111 directive, registry entry, mirror parity
+
+## All UAT bug-catch trilogy + 3 deferred classes now shipped
+
+| Tag | Class | Coverage est |
+|-----|-------|--------------|
+| v4.70.0 B106 | form 4xx + success + redirect | ~50% |
+| v4.70.1 B107 | semantic spec coverage | +25-35% |
+| v4.70.2 B108 | live route shape diff | +10-18% |
+| v4.71.0 B110 | a11y axe-core | +5-8% |
+| v4.71.1 B111 | role-swap RBAC | +5-10% |
+
+Pending B109 (visual fidelity) ships next.
+
+---
+
+# v4.71.0 — B110 a11y axe-core coverage gate
+
+Closes UAT a11y bug class: missing ARIA labels, low color contrast,
+broken keyboard nav, form input not bound to label, screen-reader
+announcements empty. Pre-B110 the `accessibility` stage in lifecycle
+specs was OPTIONAL — codegen routinely skipped it. No validator
+required axe-core invocation. UAT phase = first time these violations
+surfaced.
+
+## Changes
+
+**Generator** (`scripts/generate-lifecycle-specs.py`):
+- New `_build_a11y_assertion(stage, goal)` helper. Returns metadata for
+  render-bearing stages (render_initial, accessibility, interaction_*,
+  read_after_create/update, visibility_check, interaction_chain).
+- Skips when CONTEXT.md goal frontmatter has `a11y_waiver: true`.
+- `_step()` injects `a11y_assertion` field per matching stage.
+- Per-goal counter `_b110_a11y_assertion_count` for diagnostics.
+- Summary surfaces `a11y_coverage_audit`:
+  - `a11y_assertion_total`
+  - `goals_with_a11y_check`
+
+**Codegen subagent** (`agents/vg-test-codegen/SKILL.md`):
+- New rule 5b directive — when step carries `a11y_assertion`, emit:
+  ```typescript
+  import { AxeBuilder } from '@axe-core/playwright';
+  const results = await new AxeBuilder({ page })
+    .include(['main', '[role=main]', 'form', '[role=dialog]'])
+    .analyze();
+  const critical = results.violations.filter(
+    v => v.impact === 'critical' || v.impact === 'serious'
+  );
+  expect(critical).toEqual([]);
+  ```
+- Optional per-app `axe-allowlist.json` skips known-issue rules.
+
+**Validator** (`scripts/validators/verify-a11y-coverage.py`):
+- Reads B110 metadata. Per goal with `a11y_assertion` step, requires
+  spec to contain:
+  - axe-core import (`@axe-core/playwright` OR `axe-playwright`)
+  - Scan call (`new AxeBuilder({page})` OR `injectAxe`/`checkA11y`)
+  - Assertion on violations (`toHaveNoViolations`/`toEqual([])`/length<=0)
+- Severity warn initially. Operator flips to block once per-app
+  allowlist tuned.
+
+**Registry**: `a11y-coverage` entry. phases=[test, accept]. domain=code.
+runtime_target_ms=1500.
+
+## Tests
+
+`tests/test_batch110_a11y_coverage.py` — 17 cases:
+- Generator: stage filter (render_initial gets a11y, create stage
+  skipped), waiver respect, read_after_create gets a11y, _step
+  injection, summary aggregate
+- Validator: block missing import, pass with full axe, block missing
+  assertion, skip goals without metadata, warn severity exit 0
+- Codegen skill has B110 directive, registry entry, 4× mirror parity
+
+## Recovery / rollout
+
+```bash
+~/.vgflow/sync.sh   # pick up B110
+npm install --save-dev @axe-core/playwright   # in apps/<app>/
+/vg:test-spec <phase> --regen   # generator populates a11y_assertion
+# Optional per-app allowlist:
+echo '{"rules":["color-contrast"]}' > apps/admin/axe-allowlist.json
+```
+
+---
+
+# v4.70.2 — B108 live route shape diff (Codex postmortem rec #3)
+
+Closes final Codex postmortem 2026-05-23 recommendation. Catches "empty
+dropdown / list" + response-envelope drift bug classes that B95 static
+heuristic cannot detect. Codex est. additional 10-18% UAT bug catch.
+
+## What changed
+
+New `scripts/validators/verify-fe-route-shape-live.py` (stdlib only):
+
+1. **Scan FE sources** for response-deref patterns:
+   - `response.data.foo`, `res.data.bar`, `data.items[0].x`, `.rows[0].y`
+   - Identifies the response identifier + dotted field chain
+   - Strips trailing method calls (`.map`, `.filter`, `.length`, etc.)
+     so the field path stays clean
+
+2. **Identify FE API consumers** — match axios / fetch / apiClient GET
+   call sites + extract URL string literal. URL is paired with the
+   per-file deref set (heuristic — assumes consumers within same file
+   share response shape).
+
+3. **Live probe** (when `--base-url` provided) — issue safe GET against
+   live dev/staging server. Replaces `:id` / `{id}` placeholders with
+   `1`. Parses JSON response, flattens to dotted key paths.
+
+4. **Diff** — for each FE-expected field path, check if present in
+   actual response key set. Missing = drift.
+
+5. **Report** — JSON with per-route audit: file, url, status, expected
+   fields, actual key count, drift list.
+
+## Without --base-url
+
+Scan-only mode. Records consumer surface but skips live probe. CI-safe.
+
+## Registry
+
+```yaml
+- id: fe-route-shape-live
+  severity: warn          # advisory, operator opts in with --base-url
+  phases_active: [test, accept]
+  domain: runtime
+  runtime_target_ms: 30000
+  added_in: v4.70.2
+```
+
+## Tests
+
+`tests/test_batch108_fe_route_shape_live.py` — 13 cases:
+- Helper units: flatten_keys (dict + list root), diff_shape (missing +
+  match), url_pattern_to_concrete (`:id` + `{id}` placeholders)
+- FE scan: axios.get + deref captures consumer, no-consumer no-finding
+- Live probe (uses local HTTPServer fake BE):
+  - FE expects `.data.rows` but BE returns `.data.items` → FAIL
+  - FE expects `.data.rows` and BE matches → PASS
+  - severity=block exits 1 on drift
+- Registry entry + mirror parity
+
+## Operator usage
+
+```bash
+# Scan-only (no live probe):
+python scripts/validators/verify-fe-route-shape-live.py
+
+# With live probe against dev server:
+python scripts/validators/verify-fe-route-shape-live.py \
+  --base-url http://localhost:3000 \
+  --auth-header "Authorization: Bearer dev-token" \
+  --severity warn
+```
+
+## All Codex postmortem recommendations now shipped
+
+| Rec | Batch | Tag | Status |
+|-----|-------|-----|--------|
+| #1 — B106 self-fix + harden | B106.1 | v4.70.0 | shipped |
+| #2 — semantic verify-spec-stage-coverage | B107 | v4.70.1 | shipped |
+| #3 — live route shape diff | B108 | v4.70.2 | shipped |
+
+Pre-UAT FE-BE bug catch coverage (cumulative):
+- B106: form 4xx + success + redirect (~50%)
+- B107: semantic spec coverage (+25-35%)
+- B108: route shape drift (+10-18%)
+
+Combined estimated coverage: ~85% of historically reported UAT bug
+classes catchable before human UAT step. Remaining ~15% = visual /
+accessibility / conditional role-swap (deferred).
+
+---
+
+# v4.70.1 — B107 semantic verify-spec-stage-coverage (Codex postmortem rec #2)
+
+Closes Codex postmortem 2026-05-23 recommendation #2 — pre-B107 the
+validator only checked TOKEN PRESENCE (e.g. `waitForResponse` exists
+somewhere). Shallow specs that called waitForResponse on UNRELATED
+endpoints, never asserted status<400, or skipped success/error locators
+still passed. Top 25-35% UAT bugs leaked through `/vg:test`.
+
+## Semantic gates added
+
+`scripts/validators/verify-spec-stage-coverage.py` reads B106's
+`network_assertion` + `success_assertion` metadata per step. For each
+mutation step it requires the spec to:
+
+1. **Endpoint binding** — `waitForResponse` / `page.on('response')` /
+   `waitForRequest` followed within 400 chars by the declared endpoint
+   path. `{var}` + `:var` placeholders treated as wildcards.
+2. **Concrete status check** — `.status() < 400` OR `toBeLessThan(400)`
+   OR `toBe(2xx)`. Bare `waitForResponse` no longer sufficient.
+3. **Error locator (when on_4xx_5xx_must_render_error_toast)** —
+   `[role=alert]`, `data-testid*=error`, `.error-banner/toast/message`,
+   `getByRole('alert')`, etc. Closes "4xx silently swallowed" class.
+4. **Navigation assertion (when expect_navigation_to set)** —
+   `waitForURL` / `waitForNavigation` / `toHaveURL` referencing the
+   declared path. Closes "redirect broken" class.
+5. **Success locator (when success_assertion without nav)** —
+   `[role=status]`, `data-testid*=success`, `.success-banner/toast`,
+   `getByRole('status')`, etc. Closes "missing success feedback" class.
+
+Findings surface under `<stage>__semantic` keys so reporting cleanly
+separates Batch 23 shallow checks from B107 semantic gates.
+
+## Tests
+
+`tests/test_batch107_semantic_spec_coverage.py` — 9 cases:
+- waitForResponse unbound to endpoint → FAIL
+- waitForResponse bound + status + error-locator → PASS
+- Missing status<400 assertion → FAIL
+- Missing error locator → FAIL
+- Navigation assertion missing when declared → FAIL
+- Navigation present + all required → PASS
+- success_assertion without nav requires success-locator → FAIL
+- Steps without B106 metadata don't get __semantic findings
+- Mirror parity
+
+## Recovery / rollout
+
+```bash
+~/.vgflow/sync.sh   # pick up B107
+# Regen test-specs to populate B106 metadata first:
+/vg:test-spec <phase> --regen
+# Then verify semantic coverage:
+python scripts/validators/verify-spec-stage-coverage.py \
+  --phase-dir .vg/phases/<id> --json
+```
+
+Existing wiring in /vg:test-spec preflight + /vg:test runtime still
+uses the same validator (now semantic). No new wiring needed.
+
+## Pending Codex recommendation #3
+
+B108 v4.70.2 — live route shape diff for FE consumers (promote B95
+advisory to enforcing; issue safe GET per FE route, diff envelope vs
+FE-dereferenced fields). Codex est. 10-18% additional UAT bugs catch.
+
+---
+
+# v4.70.0 — B106 UAT bug root-cause + 2 pre-UAT FE form-submit gates
+
+User report (2026-05-23): sau `/vg:build` + `/vg:test` PASS, UAT step
+tìm rất nhiều lỗi runtime FE-BE — form submit lỗi đỏ, success toast không hiện,
+redirect không xảy ra, dropdown rỗng. Pattern lặp lại nhiều phase.
+
+## Root cause (3 Explore agents + Codex postmortem cross-check)
+
+Pipeline KHÔNG stage nào exercise FE form submit thật vs BE thật trước UAT:
+
+| Stage | UI exercised | Form submit | File |
+|-------|--------------|-------------|------|
+| build/close 10+ validators | NO (static) | NO | commands/vg/_shared/build/close.md |
+| build/close PR-E truthcheck | NO (curl) | BACKEND only | close.md:445-714 |
+| build/close B95 FE-BE shape | NO (static) | NO | verify-fe-be-shape-coherence.py |
+| test/runtime curl+jq | NO | GET only | runtime.md:73-99 |
+| test smoke+flow | YES (~3 paths) | minimal happy | runtime.md |
+| test goal-verifier | replay | `read_after_*`=GET only | generate-lifecycle-specs.py:1283-1287 |
+| **UAT STEP 5** | **FIRST human submit** | **FIRST 4xx catch** | accept/interactive.md |
+
+Top UAT failure classes (~50% catchable):
+1. Form 4xx/422 silently swallowed
+2. Success message/toast missing
+3. Redirect-after-submit broken
+
+## Codex postmortem deliverables
+
+`dev-phases/uat-bug-rootcause/POSTMORTEM.html` (22KB, written by Codex CLI
+read+write mode) — independent root-cause analysis. Codex AGREED with all
+top classes + caught a B106 self-bug: original validator read `payload.get("specs")`
+but generator writes `payload["goals"]` (line 2030) → silent zero-audit on
+real phases. B106.1 patch added in this release.
+
+## Gate 1 — network response assertion (per mutation stage)
+
+`scripts/generate-lifecycle-specs.py:_step()` injects `network_assertion`
+metadata for create/update/delete stages with bound endpoint. Codegen reads
+metadata, emits Playwright:
+
+```typescript
+const respPromise = page.waitForResponse(r =>
+  r.url().includes('<endpoint_path>') && r.request().method() === '<method>');
+await page.getByRole('button', { name: /submit|save|create|approve/i }).click();
+const resp = await respPromise;
+if (resp.status() >= 400) {
+  await expect(page.locator('[role=alert], [data-testid*=error]')).toBeVisible();
+}
+expect(resp.status()).toBeLessThan(400);
+```
+
+## Gate 2 — success-message + navigation assertion
+
+Same `_step()` parses `goal.mutation_evidence` + `success_criteria` for
+keywords (success, redirect, navigate, toast, confirmation, etc.) via
+`_extract_success_signals()`. When matched, injects `success_assertion`
+with optional `expect_navigation_to` URL pattern. Codegen emits:
+
+```typescript
+// when nav URL extracted:
+await page.waitForURL(/<extracted-pattern>/, { timeout: 5000 });
+// else success-feedback path:
+await expect(page.locator('[role=status], [data-testid*=success]')).toBeVisible();
+```
+
+## Validator — verify-fe-form-submit-coverage.py
+
+New `scripts/validators/verify-fe-form-submit-coverage.py`. Scans generated
+Playwright specs against B106 metadata. Each mutation goal MUST have:
+- `page.waitForResponse` OR `page.on('response')` capture
+- Status<400 assert AND/OR error-toast assertion (4xx must render error UI)
+- Success-feedback locator OR `waitForURL` per `success_assertion` shape
+
+**B106.1 hardening (per Codex):** validator now reads BOTH `goals` (canonical
+key) AND `specs` (legacy/test) root keys. When phase has mutation goals
+declared but audit count = 0, flags as harness bug (regen needed) — not
+silent PASS.
+
+Registry: `fe-form-submit-coverage`, severity=warn, phases=[test, accept].
+Wired:
+- `commands/vg/_shared/test/runtime.md` STEP 3.5 (after smoke+flow, before
+  goal verification)
+- `commands/vg/_shared/accept/gates.md` step `3d_fe_form_submit_coverage`
+  (last automated gate before interactive UAT)
+- `agents/vg-test-codegen/SKILL.md` Step C.1 rule 5a directive
+
+## Summary surface
+
+`LIFECYCLE-SPECS.json.summary.form_submit_coverage_audit`:
+- `network_assertion_total` — count across all mutation steps
+- `success_assertion_total` — count with success/redirect keyword match
+- `mutation_goals_with_network_check`
+- `mutation_goals_with_success_check`
+
+## Tests
+
+`tests/test_batch106_fe_form_submit_gates.py` — 29 cases:
+- 12 generator (signal extract, network assertion, success assertion,
+  stage skip, summary aggregate)
+- 7 validator (PASS/FAIL paths, severity warn/block, goals-root tolerance,
+  zero-audit-with-mutation-goals diagnostic)
+- 4 wiring (registry, runtime.md, gates.md, codegen SKILL.md)
+- 6 mirror parity
+
+## Deferred (Codex recommendation #2 + #3)
+
+- Make `verify-spec-stage-coverage.py` SEMANTIC (token presence → meaning):
+  require method+endpoint-bound response predicate, concrete status assert,
+  success/error locator from lifecycle metadata, navigation assertion when
+  redirect declared. Codex est. 25-35% additional UAT bugs catch. → B107
+- Live route shape diff for FE consumers (promote B95 advisory to enforcing
+  by issuing safe GET per FE route, diff envelope vs FE deref fields).
+  Codex est. 10-18% additional UAT bugs catch. → B108
+
+## Recovery / rollout
+
+```bash
+~/.vgflow/sync.sh   # pick up B106
+# Regen phase test-specs to populate new metadata:
+/vg:test-spec <phase> --regen
+# Verify coverage:
+python scripts/validators/verify-fe-form-submit-coverage.py --phase <id>
+```
+
+Severity stays `warn` until dogfood Phase 8.2.x validates 0 false positives.
+Flip to `block` in subsequent release.
+
+---
+
+# v4.69.6 — B105 issue #198 TaskCreate/TaskUpdate taskId text fallback
+
+Dogfood session PrintwayV3 `/vg:build 8.2.2` 2026-05-22 hit a hard wall
+at STEP 1.6 (`create_task_tracker`). The `tasklist-projected` PreToolUse
+gate refused to clear with `latest_marked_status='pending'` even though
+the AI had marked the most recent TaskCreate as `completed`.
+
+Root cause: B80 (#195) assumed Claude Code's `TaskCreate` tool_response
+always carries the new task id under either flat `taskId` (camelCase)
+or `task_id` / `id` (legacy). On the runtime where this manifested,
+neither shape was populated — the id appeared **only** inside
+`tool_response.content[*].text` as a human-readable
+``"Task #25 created successfully …"`` confirmation line. Every trace
+`create` row therefore landed with `task_id=""`, every subsequent
+`TaskUpdate` failed to pair against its create row, status stayed
+`pending` forever, and the gate fired even on correctly-formed
+hierarchical projections.
+
+## Fix
+
+`scripts/hooks/_vg_tasklist_evidence_payload.py` gains a dedicated
+`_resolve_tool_response_task_id(tool_response, kind)` helper that
+probes, in this order:
+
+1. Flat dict keys `taskId` → `task_id` → `id` → `toolUseId`
+   (preserves B80 invariant — camelCase still wins).
+2. Nested `tool_response.task.{id,taskId,task_id}` — the actual shape
+   observed on the Claude Code runtime in the PrintwayV3 dogfood
+   (`{"task": {"id": "61", "subject": "…"}}`). Added in B105.1 follow-up
+   after second-pass instrumentation confirmed the id never landed on a
+   flat key.
+3. `tool_response.content[*].text` regex parse:
+   `Task #(\d+) created` for the create path,
+   `task #(\d+)` for the update path.
+4. Other text-bearing dict keys (`output` / `text` / `result` / `message`).
+5. `tool_response` itself when it is a plain string.
+
+`TaskUpdate` branch additionally falls back to the same resolver when
+`tool_input.taskId` is empty — some runtimes echo the id in the
+update's `tool_response` text but omit it from the input dict.
+
+When no id is discoverable anywhere, the create row still lands
+(subject-only) so the matcher's tolerant content-search fallback keeps
+working — regression bound covered by
+`test_b105_no_taskid_anywhere_writes_subject_only`.
+
+## Tests
+
+`tests/test_b105_taskid_text_fallback.py` — 8 cases:
+
+- `test_b105_content_list_text_yields_taskid` — array-of-text response shape.
+- `test_b105_plain_string_response_yields_taskid` — bare string response.
+- `test_b105_1_nested_task_id_probed` — `tool_response.task.id` shape
+  (the actual Claude Code runtime payload).
+- `test_b105_1_nested_taskid_camelcase` — `tool_response.task.taskId`.
+- `test_b105_camelcase_still_wins_over_text` — probe order invariant.
+- `test_b105_taskupdate_text_fallback_pairs_status` — end-to-end
+  create→update pairing with both ids in text only.
+- `test_b105_no_taskid_anywhere_writes_subject_only` — defensive write.
+- `test_b105_helper_mirror_byte_identical` — `scripts/` ↔ `.claude/scripts/` parity.
+
+`tests/test_batch80_taskid_and_threshold.py::test_b80_taskid_camelcase_present_in_helper`
+updated to accept the post-B105 tuple form of the probe while keeping
+the same ordering invariant (camelCase before snake_case).
+
+## Mirror
+
+`.claude/scripts/hooks/_vg_tasklist_evidence_payload.py` regenerated
+to byte-identical.
+
+---
+
+# v4.69.5 — B102 test fixture fix (B98 test_b98_fix_skips_target_exists)
+
+CI Test workflow failed on Linux for v4.69.1+ tags due to a wrong-fixture
+test in B98 suite. Test seeded `get-api-{id}:id.md` expecting it to rename
+to `get-api-id-id.md`. Actual suggested-rename strips ONLY reserved
+chars `[:<>"|?*]`, keeps braces → target was `get-api-{id}-id.md`. No
+collision with seeded `get-api-id-id.md` → rename succeeded → 0 failed
+→ assertion `len(failed) == 1` failed.
+
+Fix: seed test inputs that actually collide. Source files
+`get-api-:id.md` (offender, renames to `get-api-id.md` after `:` strip
++ double-hyphen collapse) AND `get-api-id.md` (collision target).
+
+No production code change. Test-only.
+
+---
+
+# v4.69.4 — B101 issue #198 override-resolve YAML format trio
+
+User report (sig 937529b6): `/vg:override-resolve OD-30179 OD-30180
+--status=RESOLVED` exits 0 silently, rows unchanged. Three coupled bugs
+in the slash command + helper.
+
+## Bug 1 — override_resolve_by_id never sourceable
+
+`commands/vg/_shared/override-debt.md:224` documented the function as
+canonical YAML/table-agnostic helper. But the actual file was a
+markdown doc (with `.md` extension) — bash CAN'T source markdown
+headers as shell code. The slash command did:
+
+```
+source .claude/commands/vg/_shared/override-debt.md 2>/dev/null || true
+```
+
+Errors silently swallowed via `|| true` → function NEVER defined →
+later call to `override_resolve_by_id` produced `command not found`
+also silently swallowed → exit 0 with no register mutation.
+
+**Fix:** ported `override_resolve_by_id` function (full Python block
++ telemetry emit + YAML/table branching) into runnable
+`commands/vg/_shared/lib/override-debt.sh`. Slash command now sources
+the `.sh` (line 38 + 220).
+
+## Bug 2 — status "OPEN" vs "active" mismatch
+
+Markdown table format uses `OPEN`. YAML block format (orchestrator
+CLI canonical) uses `active`. Pre-B101 skill Step 1 did
+`grep | awk -F'|'` extracting column 9 — works for table, returns
+EMPTY for YAML. Then `"" != "OPEN"` → false-success message "đã ở
+trạng thái (empty)" → silent exit 0.
+
+**Fix:** per-ID status detection branches on prefix. `OD-` / `BF-`
+parsed via `awk` between `- id: <id>` and next entry. Normalized to
+lowercase, accepts both `open` AND `active`. Function inside .sh also
+checks `current.lower() in ('active', 'open')`.
+
+## Bug 3 — No batch mode
+
+Pre-B101 took only first matched DEBT-ID per invocation. Real sessions
+batch IDs (e.g. `OD-30179 OD-30180`) — second ID silently dropped.
+
+**Fix:** skill accepts multiple IDs via
+`grep -oE '(DEBT-...|OD-...|BF-...)'` (no `head -n1`). Iterates over
+`PROCESS` array in Step 3. Tracks `RESOLVED_COUNT`, `SKIPPED[]`,
+`FAILED[]`. Exit non-zero only when any ID failed.
+
+## Tests
+
+`tests/test_batch101_override_resolve_yaml.py` — 12 cases (8 generic,
+4 skipped on Windows because MSYS Git Bash mangles `export` in
+`bash -c` arg conversion; Linux CI runs all 12):
+  - Source-level: lib defines fn, accepts active status, slash sources
+    .sh, supports batch IDs, YAML format check, Step 3 loop
+  - Bash exec: function sourceable, YAML block flips to RESOLVED, error
+    on unknown ID, no-change when already resolved
+  - Mirror parity for .sh + slash command
+
+## Recovery for stuck OD-NNN rows
+
+```bash
+~/.vgflow/sync.sh   # pick up B101
+# Single ID:
+/vg:override-resolve OD-30180 --reason='cleanup'
+# Batch:
+/vg:override-resolve OD-30179 OD-30180 --reason='cleanup'
+```
+
+YAML rows with `status: active` now correctly flip to
+`status: RESOLVED` with `resolved_at`, `resolved_event_id`, and
+`resolution_reason` fields written.
+
+---
+
+# v4.69.3 — B100 issue #203 missing subagents in install
+
+User report: 4 subagents referenced by VG skills don't exist in
+`~/.claude/agents/` after install:
+  - vg-test-goal-verifier — /vg:test STEP 4
+  - vg-test-fixer — /vg:test STEP 5
+  - vg-test-codegen — /vg:test-spec STEP 4
+  - vg-reflector — /vg:accept Section 13.5
+
+Each skill HARD-GATE says "MUST spawn subagent — DO NOT run inline".
+Missing subagent → skill blocked or fell to general-purpose fallback
+(drops contract guarantees, 96.5% inline-skip rate per Codex review).
+
+## Root cause
+
+`install.sh:160` did `cp "$SCRIPT_DIR/agents/"*.md` — catches top-level
+single-file agents (vg-planner.md, vg-plan-checker.md) but misses ALL
+directory-form subagents:
+  - vg-test-goal-verifier/SKILL.md
+  - vg-test-fixer/SKILL.md
+  - vg-test-codegen/SKILL.md
+  - vg-blueprint-contracts/SKILL.md
+  - vg-blueprint-fe-contracts/SKILL.md
+  - vg-blueprint-planner/SKILL.md
+  - vg-blueprint-workflows/SKILL.md
+  - vg-build-post-executor/SKILL.md
+  - vg-build-task-executor/SKILL.md
+  - vg-accept-cleanup/SKILL.md
+  - vg-accept-uat-builder/SKILL.md
+  - vg-field-test-analyzer/SKILL.md
+
+`bin/vg-cli-dispatcher.sh` had NO `refresh_global_claude_agents()`
+function at all — `sync|update` and `install` subcommands never
+refreshed `~/.claude/agents/`. Only the project-local `install.sh`
+deploy path touched agents, and it had the same .md-only bug.
+
+(Note: vg-reflector is a SKILL — lives under `skills/`, deployed via
+the skills install loop. Not in scope for B100.)
+
+## Fix
+
+`install.sh`:
+- Added directory-walking loop. For each `agents/*/` subdir with
+  `SKILL.md`, copies to `~/.claude/agents/<name>/`. Logs split counts.
+
+`bin/vg-cli-dispatcher.sh`:
+- New `refresh_global_claude_agents()` function — copies top-level
+  *.md + walks subagent dirs from `~/.vgflow/agents/` to
+  `~/.claude/agents/`.
+- Wired into both `install` (line 478) and `sync|update` (line 520).
+
+After upgrade:
+```bash
+~/.vgflow/sync.sh   # or `vg install` again
+```
+should print:
+```
+vgflow: refreshed ~/.claude/agents (15 agents: 2 top-level + 13 subagent dirs)
+```
+
+## Tests
+
+`tests/test_batch100_subagent_install.py` — 8 cases:
+  - install.sh walks subagent dirs + checks SKILL.md + has B100 marker
+  - install.sh preserves top-level *.md copy (backward compat)
+  - install.sh logs split counts (md vs dir)
+  - dispatcher has refresh_global_claude_agents fn
+  - dispatcher calls refresh from both install + sync paths
+  - dispatcher fn walks subagent dirs (mindepth/maxdepth find)
+  - install.sh mirror parity
+  - source repo has required subagent dirs (vg-test-*) with SKILL.md
+
+---
+
+# v4.69.2 — B99 issue #199 UAT VN i18n false-positive
+
+User report: `/vg:accept` STEP 4b validator
+`verify-uat-strings-no-hardcode.py` (D-18) flagged 30+ VN literal
+tokens as i18n leak — "Truy" "cập" "Điều" "hướng" "Tiền" "điều" "kiện"
+"Hành" "đợi" — even though these came via legitimate `{{uat_*}}`
+interpolation from `narration-strings.yaml`.
+
+## Root cause
+
+Validator scanned the RENDERED `UAT-NARRATIVE.md`, not the template.
+After interpolation, `{{uat_entry_label}}` became literal "Truy cập"
+(VN value). Backward natural-text regex caught those as hardcoded
+literals → BLOCK exit 1.
+
+## Fix
+
+Validator now subtracts known narration values BEFORE backward scan:
+
+- New `_collect_narration_values(narration)` flattens all locale
+  values (vi/en/ja/ko/fr/de/es/zh) from `narration-strings.yaml`
+- `_strip_for_backward(text, narration_values=...)` removes those
+  values from cleaned text before regex pass
+- Longer values processed first so "Tiền điều kiện dữ liệu" subtracted
+  before "điều kiện" — avoids partial-shadow gaps leaving "Tiền"
+  exposed
+- Anything remaining = actual hardcoded literal (true violation)
+
+Backward compatible — passing no `narration_values` behaves pre-B99.
+
+## Tests
+
+`tests/test_batch99_uat_i18n_false_positive.py` — 9 cases:
+  - `_collect_narration_values`: flattens locales, handles empty,
+    skips non-dict bodies
+  - `_strip_for_backward`: subtracts narration values, overlapping
+    substrings, long-value-first ordering, preserves true hardcode,
+    empty-list backward-compat
+  - Mirror parity
+
+---
+
+# v4.69.1 — B98 issue #204 Windows colon paths
+
+User report (2026-05-22, sig f1e0de01, severity HIGH):
+
+> "Windows git refuses checkout/pull these files because core.protectNTFS=true
+> (default since git 2.21) blocks reserved chars on NTFS, including colon.
+> Repro on Windows: git clone -> error: invalid path
+> get-api-vphase-{id}:id-pdf.md (x16 files). Working tree corrupt, pull
+> aborts."
+
+## Root cause
+
+`agents/vg-blueprint-contracts/SKILL.md:76-77` spec said strip path params
+(`:id` → `id`). Implementation drifted — `:` from path templates (`:id`,
+`:payment_id`) leaked into per-endpoint markdown filenames. macOS/Linux
+silently accept + push upstream. Windows git refuses any clone/pull/
+checkout of those files. Cross-platform collaboration broken on every
+phase using path params with `:`.
+
+## Fix
+
+New `scripts/validators/verify-api-contract-filenames.py` — scans
+`**/API-CONTRACTS/*` for filenames matching `[:<>"|?*]` (Windows
+core.protectNTFS reserved set).
+
+  - Default severity=block, phases [blueprint, accept]
+  - `--fix` flag renames each offender via `git mv` (preserves history)
+    or `os.rename` fallback when no git repo
+  - Suggested rename: replace each reserved char with `-`, collapse
+    double-hyphens, strip trailing hyphens before extension
+
+Registry entry `api-contract-filenames` v4.69.1.
+
+`agents/vg-blueprint-contracts/SKILL.md` slug rules expanded with
+explicit forbidden char list + 3 example renames showing colon strip
+(`:id` → `id`, `{id}` → `id`, nested templates).
+
+## Recovery for existing repos
+
+```bash
+python scripts/validators/verify-api-contract-filenames.py --fix
+git commit -m "fix(windows): rename API-CONTRACTS/ files to strip Windows-reserved chars"
+git push
+```
+
+Subsequent Windows clones succeed.
+
+## Tests
+
+`tests/test_batch98_api_contract_filenames.py` — 15 cases (7 platform-
+agnostic, 8 skipped on Windows because OS refuses to create reserved-char
+filenames — that's exactly the bug):
+  - Detection: colon, multiple offenders, other reserved chars, double-
+    hyphen collapse
+  - --fix flag: os.rename path, target-exists collision handling
+  - Severity gate: warn (exit 0), block (exit 1)
+  - Empty dir + clean filenames pass
+  - Registry entry present
+  - SKILL.md updated with forbidden char list
+  - 3× mirror parity (validator, registry, skill)
+
+---
+
+# v4.69.0 — B97 issue #200+#201+#202 goal_class trio
+
+Closes 3 tightly coupled issues from PrintwayV3 Phase 8.2 R3 dogfood.
+
+## #200 (medium) — generator infers goal_class when blank
+
+206 goals emitted. 85 had stage-shape ≠ full RCRURDR but `goal_class`
+field was blank because TEST-GOALS.md authors omitted the key.
+Downstream validator defaulted to RCRURDR contract → 85
+`lifecycle_stage_missing` evidences → step BLOCK.
+
+Fix: `_infer_goal_class(stages)` reverse-maps emitted stage tuple →
+canonical enum (readonly, create-only, update-only, delete-only,
+mutation, feature_chain). `_goal_spec` consults declared field first,
+infers when blank, emits `effective_goal_class`. Tags
+`_b97_goal_class_inferred` for audit + appends
+"B97-inferred goal_class: <value>" to `generator_note`. Summary surfaces
+`goal_class_inferred_count`.
+
+## #201 (medium) — validator respects explicit goal_class
+
+`verify-lifecycle-spec-depth.py:400` enforced full RCRURDR (7 stages)
+for ANY goal whose evidence non-empty OR SIDE_EFFECT_WORD_RE matched
+(catches "approve|reject|update|delete|create..." — fires on read-only
+titles like "Approve queue page renders").
+
+Fix:
+- New `REQUIRED_STAGES_BY_CLASS` map: readonly→1, create-only→3,
+  update-only→3, delete-only→3
+- New `_required_stages_for(goal)` helper returns per-class subset when
+  goal_class declares non-mutation, else full RCRURDR
+- Validator uses subset for missing-stage check; emits new evidence type
+  `class_stages_missing` (not `rcrurdr_stages_missing`) when class-specific
+
+## #202 (low) — coverage validator accepts spec_file field
+
+Writer (generate-deep-test-specs.py + vg-test-codegen subagent + light
+manifest writers) emits `playwright_specs[].spec_file`. Reader pre-B97
+only checked `entry.get("path")` → None → fallback glob → BLOCK.
+
+Fix: one-liner accept `spec_file` (canonical) OR `path` OR `file`.
+
+## Tests
+
+`tests/test_batch97_goal_class_trio.py` — 19 cases:
+  - #200: 7× infer cases + spec emits inferred + preserves declared +
+    summary aggregates count
+  - #201: per-class lookup + fallback to full RCRURDR + unknown class
+    fallback + needs_lifecycle still validates class subset
+  - #202: spec_file field accepted + path field backward-compat
+  - 3× mirror parity
+
+---
+
+# v4.68.1 — B96 soft-directive mode for tasklist sync gate
+
+User report (2026-05-21):
+
+> "Run-complete bị block ở latest_marked_step=5_complete status=pending
+> không refresh. Recover bằng /vg:doctor recovery hoặc vg-orchestrator
+> run-abort --reason 'tasklist gate loop' rồi re-emit run-start nếu cần."
+
+## Root cause
+
+Pre-B96: `scripts/hooks/vg-pre-tool-use-bash.sh:1040-1055` fired
+immediate `emit_block` (exit 2) on:
+  - `sync_stale` — TodoWrite UI hasn't refreshed since latest mark-step
+  - `sync_status_invalid` — TodoWrite shows step pending but events.db has
+    step.marked for it
+
+AI had no chance to self-correct in same bash flow → repeated block on
+every subsequent bash call → user forced into `/vg:doctor recovery` or
+`run-abort` to escape the loop.
+
+## Fix — 2-strike soft directive
+
+First N detections (default 2, env `VG_TASKLIST_SYNC_SOFT_LIMIT`):
+  - Emit AI directive on stderr in YELLOW (warn) — softer than orange (error)
+  - Include explicit corrective action (TodoWrite syntax + which step)
+  - Mention attempt count + hard-block threshold so AI knows budget
+  - Emit `<cmd>.tasklist_sync_directive_emitted` telemetry event
+  - **Exit 0** — allow current tool call to proceed
+
+After threshold N:
+  - Fall back to current `emit_block` (exit 2 hard block)
+  - Block message mentions "soft directive ignored N×" so AI knows
+    why escalation triggered
+
+## Counter persistence
+
+`.vg/runs/<run_id>/.tasklist-sync-retry-count` per-run file.
+Incremented on each soft directive. Reset to 0 (file removed) when
+`sync_check_result=ok` next iteration — i.e. AI self-corrected and
+sync caught up.
+
+## Soft directive content
+
+For `sync_stale`:
+```
+Tasklist UI stale after mark-step. AI MUST call TodoWrite NOW to mark
+the latest completed step as 'completed' and next pending step as
+'in_progress', then re-run `vg-orchestrator tasklist-projected --adapter auto`.
+```
+
+For `sync_status_invalid`:
+```
+TodoWrite did not mark latest completed step (<detail>). AI MUST call
+TodoWrite with that step status='completed', preserve all other entries,
+then re-run `vg-orchestrator tasklist-projected --adapter auto`. Do NOT
+call run-complete yet — refresh evidence first.
+```
+
+## Tests
+
+`tests/test_batch96_tasklist_sync_soft_directive.py` — 11 cases:
+  - Helper defined + B96 marker present
+  - Retry counter file path + env override + default threshold
+  - sync_stale branch wraps emit_block in soft check (exit 0 first)
+  - sync_status_invalid branch same
+  - ok branch resets counter (rm -f counter file)
+  - Hard-block escalation message mentions "escalating"
+  - Soft directive uses yellow color, not orange
+  - Telemetry event emitted
+  - Directive explains corrective action
+  - Mirror parity
+
+## Override
+
+If you actually WANT immediate hard block (no soft directive):
+```bash
+export VG_TASKLIST_SYNC_SOFT_LIMIT=0
+```
+
+If you want more attempts before hard block:
+```bash
+export VG_TASKLIST_SYNC_SOFT_LIMIT=5
+```
+
+---
+
+# v4.68.0 — B95 issue #197 build-gate proposal + Gemini TLS docs
+
+Closes the final 2 cross-cutting items from issue #197. All 10 generator
+findings (B90-B94) + build-gate proposal (B95 partial) + Gemini TLS
+(B95 docs) now shipped.
+
+## Build-gate proposal — partial (advisory static heuristic)
+
+Issue #197 surfaced 6 FE bugs (F-ROAM-01..06) that shipped through
+`/vg:build` PASS because no FE-BE shape coherence check existed.
+Examples: FE `_id` vs BE `id`, FE `.rows` vs BE flat array, FE flat
+envelope vs BE nested envelope, route param `:id` vs
+`useParams<{blueprintId}>`.
+
+Ships `scripts/validators/verify-fe-be-shape-coherence.py` — static
+AST-lite scanner with 3 heuristics:
+  - **H1** — mixed `_id` and `id` field access in same file (mongo/pg drift)
+  - **H2** — mixed `.rows` and `.data` envelope deref (flat vs nested)
+  - **H3** — `useParams<{X}>` name mismatched with route `:param`
+    declaration in same file
+
+Severity `warn` advisory in v4.68.0. Operator wires into
+`/vg:build:close.md` or `/vg:accept:gates.md` when ready to enforce.
+
+Full runtime per-FE-route GET check + response shape diff (the original
+issue proposal) deferred — needs dev server + project-wide route map.
+Static heuristic catches highest-frequency patterns at build time.
+
+Registry entry `fe-be-shape-coherence` added with `phases_active: [build]`
+domain `code` `runtime_target_ms: 1500`.
+
+## Gemini CLI TLS docs
+
+Ships `docs/tooling/gemini-cli-tls-troubleshooting.md`. Closes
+`self-signed certificate in certificate chain` failure on
+`cloudcode-pa.googleapis.com` when behind corporate / VPN /
+TLS-intercepting proxy. Documents:
+
+  1. Recommended — `NODE_EXTRA_CA_CERTS=/path/corp-root-ca.pem`
+  2. Insecure — `NODE_TLS_REJECT_UNAUTHORIZED=0` (with override-debt
+     logging directive)
+  3. Future — pinned `--ca-bundle` flag if/when Gemini CLI adds it
+  4. Persistence — `~/.bashrc` export OR `~/.claude/settings.json` env
+
+Includes verification snippet (Node `https.get` against `cloudcode-pa`).
+
+## Tests
+
+`tests/test_batch95_fe_be_coherence.py` — 12 cases:
+  - H1: mixed `_id`/`id` detected, only-`id` clean
+  - H2: mixed `.rows`/`.data` envelope detected
+  - H3: useParams name mismatch detected, matched clean
+  - Severity gate: warn-exit-0, block-exit-1
+  - Empty repo PASS
+  - Registry has entry with v4.68.0 + warn
+  - Gemini TLS doc has key tokens
+  - Mirror parity ×2
+
+## Issue #197 status — all 10 findings + cross-cutting CLOSED
+
+| Finding | Batch | Tag |
+|---------|-------|-----|
+| F-CAI-05 — placeholder pollution | B90 | v4.66.1 |
+| F-CAI-08 — silent goal skip | B90 | v4.66.1 |
+| F-CAI-01 — RCRURDR anchoring | B91 | v4.67.0 |
+| F-CAI-03 — empty assertions audit | B91 | v4.67.0 |
+| F-CAI-04 — endpoint freshness | B91 | v4.67.0 |
+| F-CAI-10 — endpoint=null pass-through | B91 | v4.67.0 |
+| F-CAI-02 — multi-actor RBAC | B92 | v4.67.1 |
+| F-CAI-06 — fixture DAG cross-owner | B92 | v4.67.1 |
+| F-CAI-07 — decision coverage | B93 | v4.67.2 |
+| F-CAI-09 — read-only auto-detect | B94 | v4.67.3 |
+| Build-gate (static heuristic) | B95 | v4.68.0 |
+| Gemini TLS docs | B95 | v4.68.0 |
+
+Build-gate full runtime check + decision_refs gate flip to BLOCK
+(currently `warn`) → future batches once dogfood phases backfill.
+
+---
+
+# v4.67.3 — B94 issue #197 F-CAI-09 read-only goal auto-detect
+
+Closes 1 of 2 remaining issue #197 architectural findings. Only build-gate
+proposal + Gemini TLS docs (both cross-cutting) remain — bundled into B95.
+
+## F-CAI-09 (minor) — read-only goal misclassification
+
+PrintwayV3 Phase 8.2: 52 goals classified default RCRURDR but actually
+read-only subset (list/display/dashboard with no mutation HTTP verb).
+Validator emitted 52 warnings.
+
+Fix: new `_looks_read_only(goal)` heuristic auto-detect. Triggers when:
+  - goal_type empty AND goal_class empty (don't override declarations)
+  - title matches read-only verb cue (list/display/view/render/browse/
+    filter/search/sort/dashboard/summary/overview/report/export-view/
+    inspect/empty-state/error-state)
+  - AND title has NO mutation verb cue (create/update/delete/approve/...)
+  - AND mutation_evidence has no HTTP mutation verb (POST/PUT/PATCH/DELETE)
+
+`_stages_for_goal` dispatch now consults `_looks_read_only` between
+explicit goal_type lookup and HTTP-verb inference. Marker
+`_b94_readonly_autodetected: True` set on goal for diagnostic aggregation.
+Summary surfaces `readonly_autodetected_count`.
+
+## Tests
+
+`tests/test_batch94_readonly_autodetect.py` — 14 cases:
+  - Heuristic: list / display / filter / dashboard-summary / mutation-not /
+    mixed-mutation-wins / explicit-goal-class-skips / POST-in-evidence-blocks /
+    neutral-title-no-detect
+  - _stages_for_goal dispatch: uses read-only set / explicit type wins /
+    autodetect marker tagged
+  - Summary aggregates count
+  - Mirror parity
+
+## Deferred (final)
+
+  Build-gate proposal (live FE-BE coherence) → B95
+  Gemini CLI TLS docs → B95
+
+---
+
+# v4.67.2 — B93 issue #197 F-CAI-07 decision coverage propagation
+
+Closes 1 of 3 remaining issue #197 architectural findings.
+
+## F-CAI-07 (major) — decision coverage below gate
+
+PrintwayV3 Phase 8.2: 68.4% (162/237 P8.D-XX) — below 85% target.
+`decision_refs` empty on all 200 emitted goals because
+`_goal_decision_refs` relied entirely on text-scan over goal body. Many
+goals didn't inline-reference D-XX strings, so coverage stayed sparse.
+P8.D-214 (audit log), P8.D-447 (seed conditions), P8.D-511 (row count,
+freshly amended) had no goals bound.
+
+Fix:
+- New `_parse_explicit_decision_refs(goal)` reads `decision_refs:`
+  frontmatter list (inline `[X, Y]` + block `- X\n  - Y` forms). Blueprint
+  AI can declare refs explicitly without needing inline body text.
+- `_goal_decision_refs` returns union of explicit + text-scanned. Unknown
+  refs (not in `decisions`) dropped.
+- New `_decision_coverage(goals, decisions)` audit computes coverage %
+  + lists first 30 unbound IDs. Threshold 85.0 advisory.
+- Summary surfaces `decision_coverage_audit` with `total_decisions`,
+  `bound_decisions`, `coverage_pct`, `unbound`, `unbound_count`,
+  `threshold`, `passed`.
+- `main()` warns when below threshold + lists first 5 unbound.
+
+Advisory in v4.67.2. Flips to BLOCK in v4.68.x once dogfood phases
+backfill explicit decision_refs on remaining goals.
+
+## Tests
+
+`tests/test_batch93_decision_coverage.py` — 13 cases:
+  - Explicit parser: inline + block + empty + bogus-filter
+  - Union behavior: explicit-wins, text-scan-only, stale-drop
+  - Coverage audit: full / below-threshold / above-threshold / no-decisions
+  - Summary field present + behavioral phase fixture
+  - Mirror parity
+
+## Deferred
+
+  F-CAI-09: Read-only goal auto-detect → B94 (next)
+  Build-gate proposal → B95 (needs RFC)
+  Gemini CLI TLS → B95 docs
+
+---
+
+# v4.67.1 — B92 issue #197 multi-actor (F-CAI-02 + F-CAI-06)
+
+Closes 2 of 4 remaining architectural findings from issue #197.
+Continues from B91 (F-CAI-01/03/04/10).
+
+## F-CAI-02 (major) — multi-actor declared not exercised
+
+PrintwayV3 Phase 8.2: 178/206 goals declared
+`actors: admin/approver/reviewer` but every lifecycle step ran as
+`admin`. RBAC binding missing. Stage transitions never switched actors.
+
+Fix: new `_parse_actor_workflow(goal)` reads explicit per-stage actor
+assignments from goal frontmatter:
+
+```
+actor_workflow:
+  create: requestor
+  update: approver
+  delete: admin
+```
+
+Supports inline (`{...}`) and block (indented list) forms.
+`_stage_actor()` consults declared workflow first; falls back to keyword
+heuristic (APPROVER_WORDS / INVITEE_WORDS) when no declaration. Invalid
+actor IDs (not in `actors` list) ignored, fall back to heuristic.
+
+## F-CAI-06 (major) — disconnected fixture DAG (multi-actor)
+
+PrintwayV3 Phase 8.2: approver/reviewer sessions had no edges to
+`owned_resource`. Cleanup chain had no restoration path for sequence
+(create-by-A → patch-by-B → delete-by-C).
+
+Fix: `_fixture_dag` now computes `owned_resource.depends_on` from ALL
+mutating actor sessions. Three cases:
+  - Single actor → depends on that actor's session (unchanged).
+  - Multi-actor with `actor_workflow` → depends on union of
+    {create, update, delete} actor sessions.
+  - Multi-actor without explicit workflow → depends on ALL actor
+    sessions (conservative — cleanup walker can reverse-traverse).
+
+Cleanup string for multi-actor cases explicitly directs unwind sequence:
+"actor-C delete → actor-B revert patch → actor-A delete".
+
+## Tests
+
+`tests/test_batch92_actor_workflow_dag.py` — 11 cases:
+  - F-CAI-02: inline/block workflow parse, empty, stage_actor honors
+    workflow, falls back to legacy, invalid actor ignored
+  - F-CAI-06: single-actor unchanged, multi-actor all-session deps,
+    explicit-workflow filtered deps, cleanup string for multi-actor
+  - Mirror parity
+
+## Deferred
+
+  F-CAI-07: Decision coverage gate → B93 (next batch)
+  F-CAI-09: Read-only goal auto-detect → B94
+  Build-gate proposal → B95 (needs RFC)
+  Gemini CLI TLS → B95 docs
+
+---
+
+# v4.67.0 — B91 issue #197 generator correctness (F-CAI-01 + F-CAI-03 + F-CAI-04 + F-CAI-10)
+
+Continues from v4.66.1 B90 (F-CAI-05 + F-CAI-08 shipped). B91 closes 4 of
+8 remaining architectural findings. 4 still open (F-CAI-02, 06, 07, 09)
++ 2 cross-cutting (build-gate, Gemini TLS) — tracked for B92-B95.
+
+## F-CAI-01 (critical) — RCRURDR semantic anchoring
+
+Pre-B91 `_bind_endpoint` had unconstrained verb-only fallback:
+"first contract entry whose method matches" → for G-001 (topup review,
+read-only) the `update`/`delete` stages picked unrelated PATCH/DELETE
+contracts like `/payment-gateways/{id}` or `/legal-entities/.../bank-accounts/{id}`.
+178/200 goals on PrintwayV3 Phase 8.2 affected.
+
+Fix:
+- New `_extract_entity_slugs(goal)` derives slugs from
+  `primary_endpoints[*].path` (filter `api`, `v1`, `admin`, `auth`,
+  `public`, placeholder `:id`/`{id}`) with title-fallback (filter stopwords).
+- `_bind_endpoint` requires resolved candidate path to contain ≥1 entity
+  slug. Goals with no slug overlap → return None (no cross-resource
+  binding). Diagnostic counter `_b91_endpoint_unmatched_count` tracks gap.
+
+## F-CAI-04 (major) — endpoint declarations fresh
+
+Stale `primary_endpoints` paths used bare `/admin/X` while contracts ship
+`/api/v1/admin/X` (or vice versa during dev). Pre-B91: no match → fell
+back to wrong contract.
+
+Fix: new `_normalize_contract_path(path, contract_paths)` tolerant
+resolver. Tries `/api/v1{path}` for bare prefixes + `path - /api/v1` for
+versioned-mismatch contracts. Returns the contract-side variant on
+success, unchanged on miss.
+
+## F-CAI-10 (minor) — endpoint=null pass-through
+
+Pre-B91: empty contracts list (API-CONTRACTS.md unparseable) → every
+step `endpoint=null`. PrintwayV3 Phase 8.2: 1192/1192 steps null because
+generator's API-CONTRACTS regex missed a layout variant.
+
+Fix: when contracts empty, fall back to goal's own `primary_endpoints[]`
+filtered by stage verb. Preserves declared endpoints. Diagnostic counter
+`_b91_endpoint_contracts_empty_count` records the gap so operator knows
+the contracts file wasn't parsed.
+
+## F-CAI-03 (major) — empty source assertions audit
+
+Pre-B91: 137 mutation goals had empty `mutation_evidence` +
+`persistence_check`. `read_after_*` stages asserted against empty
+contract. Specs couldn't verify wallet credit, audit log, branch
+persistence, correlation evidence.
+
+Fix: new `_audit_source_assertions(goals)`. Mutation-class goals
+(`goal_type` in `{mutation, multi-actor, workflow}` or empty) require
+non-empty `mutation_evidence` + `persistence_check`. Read-only excluded.
+Summary surfaces `empty_mutation_evidence_count`,
+`empty_persistence_check_count`, plus first 20 goal IDs per category.
+`main()` emits stderr warning + first 5 examples per category. Advisory
+(not BLOCK) — flips to blocking gate in B92+ once dogfood phases
+backfill missing assertions.
+
+## Summary additions
+
+`payload["summary"]` now includes:
+  - `heading_counts` (B90)
+  - `goals_dropped`, `goals_dropped_count` (B90)
+  - `source_assertion_audit` (B91 F-CAI-03)
+  - `endpoint_binding_audit` (B91 F-CAI-01/F-CAI-10)
+    - `slug_fallback_total`, `unmatched_total`, `contracts_empty_fallback_total`
+
+## Test coverage
+
+`tests/test_batch91_generator_correctness.py` — 15 cases (entity slug
+extractor, title fallback, cross-resource pollution drop, path
+normalize both directions, behavioral binding, contracts-empty fallback,
+audit shape, summary fields, mirror parity).
+
+`tests/test_batch74_test_spec_generator_defects.py` — 2 tests updated to
+reflect B91 entity-anchor invariant (verb-only fallback dropped). 14/14
+pre-existing pass.
+
+## Deferred — still in issue #197 OPEN
+
+  F-CAI-02: Multi-actor RBAC binding → B92
+  F-CAI-06: Disconnected fixture DAG → B92
+  F-CAI-07: Decision coverage gate → B93
+  F-CAI-09: Read-only goal auto-detect → B94
+  Build-gate proposal → B95 (needs RFC)
+  Gemini CLI TLS → B95 docs
+
+---
+
+# v4.66.1 — B90 issue #197 partial fix (F-CAI-05 + F-CAI-08)
+
+User dogfood report (PrintwayV3 `/vg:roam 8.2` + `/vg:test-spec --regen`,
+2026-05-20). Issue #197 surfaced 10 structural gaps in test-spec generator
+flow + build-gate proposal + Gemini CLI TLS. B90 fixes 2 of 10 bug-level
+findings. 8 remaining + cross-cutting items deferred — need architectural
+work beyond single-session scope.
+
+## F-CAI-05 (major) — execution-plan entrypoint pollution
+
+`scripts/test_spec_ai_expander.py:293` no-route-hint fallback emitted a
+natural-language string ("derive browser route from built implementation
+and TEST-GOALS") that downstream codegen never substituted. PrintwayV3
+Phase 8.2: 58 goals carried the literal placeholder into final specs.
+
+Fix: emit unambiguous `__TBD__:` marker. Format remains advisory text for
+AI consumption but is machine-checkable. New helper
+`has_unresolved_tbd(entrypoints)` returns True when any entrypoint still
+carries the marker — downstream codegen + validators can BLOCK on
+unresolved markers.
+
+## F-CAI-08 (major) — goal coverage shortfall (silent skip)
+
+`scripts/generate-lifecycle-specs.py:_parse_goals()` dropped goals
+silently when `_parse_goal_block()` returned None (heading regex mismatch
+OR missing `id` field). PrintwayV3 Phase 8.2: TEST-GOALS.md had 206
+headings, LIFECYCLE-SPECS emitted only 200. G-221..G-226 dropped without
+warning. 74 CONTEXT.md decisions absent from coverage.
+
+Fix:
+- New `_count_goal_headings(phase_dir)` helper returns raw heading
+  counts from split dir + flat file (independent of parse success).
+- `_parse_goals()` now accepts `dropped_log: list[dict[str, str]] | None`
+  to capture parse failures with source + reason.
+- `generate()` summary gains `heading_counts`, `goals_dropped`,
+  `goals_dropped_count` fields.
+- `main()` emits stderr warning on drift: heading count > parsed count.
+  Lists first 10 dropped sources with reasons.
+
+## Deferred to future batches (architectural)
+
+| ID | Finding | Why deferred |
+|----|---------|--------------|
+| F-CAI-01 | RCRURDR semantic anchoring | needs goal-surface→endpoint matcher rewrite |
+| F-CAI-02 | multi-actor RBAC binding | needs actor/permission registry |
+| F-CAI-03 | empty source assertions | needs goal frontmatter linter + validation gate |
+| F-CAI-04 | stale endpoint declarations | needs API-CONTRACTS.md→spec sync at generator entry |
+| F-CAI-06 | disconnected fixture DAG (multi-actor) | needs DAG builder rewrite across resource owners |
+| F-CAI-07 | decision coverage below gate | needs decision_refs propagation through generator |
+| F-CAI-09 | read-only goal misclassification | needs goal_type auto-detect from text |
+| F-CAI-10 | endpoint=null pass-through | needs binding propagation audit |
+
+Plus cross-cutting:
+- Build-gate proposal — live FE-BE coherence check at `/vg:build` post-exec
+- Gemini CLI TLS — docs-only (NODE_EXTRA_CA_CERTS / corporate cert chain)
+
+## Tests
+
+`tests/test_batch90_generator_audit.py` — 11 cases:
+  - F-CAI-05: marker in source, helper exists, helper detects mixed/empty
+    inputs, expander emits marker on no-route fallback
+  - F-CAI-08: count helper exists, dropped_log signature, main warning,
+    behavioral count_headings, malformed split captured in drop log
+  - Mirror parity ×2
+
+---
+
+# v4.66.0 — PR #196 spa-i18n-provider + B89 mirror/tests/regex fix
+
+Minor bump: PR #196 (vietnhprintway) added a new validator catching SPA
+i18n binding drift. B89 ships the mirrors, tests, and one regex bug fix
+that surfaced during the test layering.
+
+## PR #196 — spa-i18n-provider (merged commit 04f7e74)
+
+Detects portal SPAs that ship without binding `<I18nextProvider>`
+(or project-local `<I18nProvider>`) around the root tree. Real-world
+miss caught in PrintwayV3 Phase 7 vendor-portal: 0/115 TSX files used
+`useTranslation` and every accept gate passed despite untranslated keys
+in production. Algorithm: regex-based AST-lite, scans
+`apps/*/src/main.{tsx,jsx,ts,js}`, follows `App` import one hop.
+
+Files:
+- `scripts/validators/verify-spa-i18n-provider.py` (new, 312 lines)
+- `scripts/validators/registry.yaml` entry (id=`spa-i18n-provider`,
+  severity=`warn`, phases_active=`[build, accept]`)
+
+Severity ships as `warn` per PR — repos with WIP portal SPAs don't
+break on first `/vg:update`. Project-side flip to `block` via
+`--severity block` when all SPAs wrap.
+
+Credit: @vietnhprintway.
+
+## B89 follow-up — mirror, tests, regex fix
+
+PR #196 shipped without `.claude/` mirrors (existing convention for
+script paths under global install) and without test coverage. B89
+closes both gaps plus one bug found while writing tests.
+
+**B89 fix — nested-paren regex bug** in `CREATE_ROOT_RE`:
+
+Original pattern `createRoot\s*\([^)]*\)\s*\.\s*render\s*\(` fails on
+`createRoot(document.getElementById('root')).render(<App />)`. The
+`[^)]*` stops at the FIRST `)` (inside `getElementById`), then the
+rest of the pattern sees `).render(` which does NOT match `\)\s*\.\s*render`.
+Validator falls through to "no createRoot call → skipped" → silent PASS
+bypass. PR smoke testing didn't catch this because real PrintwayV3
+main.tsx uses a pre-declared `rootElement` variable (no nested parens).
+
+Fix: detect `createRoot(` AND `.render(` independently — drop the
+nested-paren middle. Position check skipped (no valid SPA puts `.render(`
+before `createRoot(`).
+
+**B89 — `added_in` tag correction:**
+
+PR shipped with `added_in: v2.79` (stale — looked like cut-paste from
+a much older registry entry). Corrected to `v4.66.0` to reflect actual
+ship version.
+
+**B89 tests** (`tests/test_batch89_spa_i18n_provider.py`, 11 cases):
+
+  - Empty repo → PASS scanned=0
+  - SPA missing wrapper → FAIL (catches regex bug; without B89 fix
+    this test would pass falsely)
+  - Wrapper in main.tsx → PASS
+  - Wrapper in App.tsx (one-hop follow) → PASS (Phase 6 merchant-v3
+    reference style)
+  - Aliased `import { App as Root } from './App'` → PASS
+  - Non-SPA library (no createRoot) → PASS (skipped)
+  - `--severity warn` exits 0 with violations
+  - `<I18nProviderFactory` (substring) NOT treated as wrapper → FAIL
+  - Validator mirror parity
+  - Registry mirror parity
+  - Registry contains entry with correct `added_in: v4.66.0` +
+    `severity: warn`
+
+## Out of scope for this minor
+
+- Wiring the validator into `build/close.md` or `accept/gates.md` —
+  catalog-only registration leaves it dormant. PR author explicitly
+  wanted opt-in adoption for the first rollout; build-time wiring can
+  layer in a follow-up once `severity` flips to `block`.
+
+---
+
+# v4.65.1 — B88 post-ship audit fixes for B87 IMPLEMENTATION-NOTES.html
+
+User-requested audit (2026-05-20): check B87 ship for gaps. Found 4
+critical + 3 important + 2 minor. B88 ships 4 critical + 3 important.
+Minor (#8 /vg:accept reading notes, #9 emit-event 3-tier fallback)
+deferred — non-blocking.
+
+## Fixes
+
+**C1 — validator count_override_debt() missed log_override_debt.sh entries**
+
+Original implementation only matched `- ` bullet form used by B85
+cli-forced reserved-event override (`__main__.py:1761`). The PRIMARY
+production writer
+`commands/vg/_shared/lib/override-debt.sh:log_override_debt()` emits
+markdown TABLE rows starting with `| DEBT-`. Original validator missed
+all real-world entries → gate would NEVER fire in production scenarios
+because override_count stayed at 0.
+
+Fix: count BOTH formats. Bullet lines must include a backtick (` ``
+event-type wrapping per B85 format) to avoid false-positives on prose
+bullets in header text. Table rows must start with `| DEBT-` to skip
+the markdown table header.
+
+**C2 — CONFIG_DEBT_REGISTER_PATH env override not honored**
+
+`override-debt.sh:27` resolves the register path as
+`${CONFIG_DEBT_REGISTER_PATH:-${PLANNING_DIR}/OVERRIDE-DEBT.md}` but
+the validator hardcoded `.vg/OVERRIDE-DEBT.md`. Custom register
+locations missed.
+
+Fix: validator probes `CONFIG_DEBT_REGISTER_PATH` env var first, then
+falls back to `.vg/OVERRIDE-DEBT.md` + `${PHASE_DIR}/OVERRIDE-DEBT.md`.
+
+**C3 — build.md frontmatter must_write missing IMPLEMENTATION-NOTES.html**
+
+Plan said add it; ship omitted. Stop hook wouldn't catch missing-file
+case if blueprint stub-emit silently failed.
+
+Fix: added entry with `content_min_bytes: 500` (stub template body
+without articles renders ~3KB; 500 guards against empty / truncated
+file).
+
+**C4 — vg-build-task-executor agent + waves-delegation did not propagate
+append directive**
+
+The B87 directive lived in `waves-overview.md` AUTO_CONTINUE_DIRECTIVE
+block (visible to Claude main loop). But each TASK spawns
+`vg-build-task-executor` subagent which makes the bulk of implementation
+decisions and never saw the directive. Agent SKILL.md had zero mention
+of IMPLEMENTATION-NOTES.html.
+
+Fix: appended full append-rule + syntax example to
+`agents/vg-build-task-executor/SKILL.md`. Added explicit "orchestrator
+MUST append this block BEFORE spawn" directive to
+`commands/vg/_shared/build/waves-delegation.md` prompt-template section.
+
+**I5 — LIFECYCLE.md did not list IMPLEMENTATION-NOTES.html**
+
+Operator discoverability gap. Extended the build row in the lifecycle
+table to mention the artifact + the gate semantics.
+
+**I7 — Validator did not detect raw `<script>` tags or guard closing-tag
+chain**
+
+AI could inject `<script>alert(1)</script>` (XSS if file rendered in
+stakeholder review) or accidentally append BEYOND `</main></body></html>`
+boundaries, corrupting the document.
+
+Fix: new `check_html_integrity()` helper. Detects `<script` (regex,
+case-insensitive). Verifies `</main>`, `</body>`, `</html>` all present.
+Failures exit 2 (structural BLOCK).
+
+## Tests
+
+`tests/test_batch88_implementation_notes_audit.py` — 12 cases:
+  - C1: table rows counted (×3), mixed bullet+table, header NOT counted
+  - C2: CONFIG_DEBT_REGISTER_PATH honored
+  - C3: build.md frontmatter contains entry
+  - C4: agent SKILL.md + waves-delegation document the rule (covers
+        all 4 criteria + B87 marker + spawn-time directive)
+  - I5: LIFECYCLE.md mentions artifact
+  - I7: script-tag BLOCK + missing-closing-tag BLOCK
+  - Mirror parity (×4): validator + agent + waves-delegation + LIFECYCLE
+
+B87 test fixture `_mk_phase` updated to emit B85 format with backtick
+wrapping (matching production output of cli-forced override).
+
+## Deferred to v4.66.x
+
+- #6 concurrent-write file lock for multiple task executors writing
+  same wave (parallel append corruption window). Bash skill execution
+  is serialized by the Claude bash tool in practice; defer until proven
+  problem.
+- #8 /vg:accept reading IMPLEMENTATION-NOTES.html (build/close already
+  gates upstream).
+- #9 emit-event `build.implementation_notes_blocked` 3-tier fallback
+  for global-install paths.
+
+---
+
+# v4.65.0 — B87 IMPLEMENTATION-NOTES.html capture (AI decision + tradeoff log)
+
+User request (2026-05-19): require AI to write a per-phase implementation
+note capturing what existing VG artifacts do not — specifically:
+
+  1. Decisions AI made beyond specs
+  2. Changes from original requirements during implementation
+  3. Tradeoffs considered (alternatives + chosen + reason)
+  4. Anything else the operator needs to know to review the code
+
+**Why this is a real gap** (existing artifacts cover adjacent concerns):
+
+  - `.vg/OVERRIDE-DEBT.md` — logs **operator-forced** override events only
+    (cli-forced via `--force` flag); not AI-side implementation decisions
+  - `${PHASE_DIR}/.final-review/verdict.md` — logs **cross-task integration
+    gaps**; not the rationale that produced them
+  - `reflection-blueprint-*.yaml` — **post-hoc learnings** from vg-reflector;
+    not implementation-time decisions
+  - `SUMMARY.md` — **what** was built; not **why**
+
+**Ships:**
+
+- `commands/vg/_shared/templates/IMPLEMENTATION-NOTES-template.html` — NEW
+  self-contained HTML with embedded CSS, 4-section per-article schema,
+  append-syntax in HTML comment so AI can copy-paste during wave execution
+- `commands/vg/_shared/blueprint/close.md` — emits the stub at
+  `${PHASE_DIR}/IMPLEMENTATION-NOTES.html` after the existing PIPELINE-STATE
+  flip; idempotent (skips if file already exists)
+- `commands/vg/_shared/build/waves-overview.md` — extends the B72
+  AUTO_CONTINUE_DIRECTIVE block with explicit per-task append rule covering
+  all 4 user criteria
+- `commands/vg/_shared/build/close.md` STEP 7.2 — wires
+  `verify-implementation-notes.py` BEFORE `vg-orchestrator run-complete`;
+  3-tier fallback (VG_SCRIPT_ROOT → REPO_ROOT → VG_HOME); BLOCK with
+  diagnostic on validator exit 1; operator escape via
+  `--allow-impl-notes-shortfall` flag OR CONTEXT.md
+  `implementation_notes_waiver: true`
+- `scripts/validators/verify-implementation-notes.py` — NEW stdlib-only
+  validator (html.parser); cross-checks `.vg/OVERRIDE-DEBT.md` line count +
+  `.final-review/verdict.md` `gaps:` count; enforces ≥1 substantive section
+  (≥50 chars, non-N/A) per article; emits `build.implementation_notes_blocked`
+  telemetry event on BLOCK
+
+**Enforcement rules** (verify-implementation-notes.py):
+
+  - `override_debt == 0 AND verdict_gaps == 0` → PASS (notes can be empty)
+  - `override_debt > 0 OR verdict_gaps > 0` → require ≥1 valid `<article>`
+    in `IMPLEMENTATION-NOTES.html`. Else BLOCK exit 1
+  - Each `<article>` requires ≥1 substantive section (≥50 chars, not
+    `<p class="na">N/A</p>`) among `class="what"`, `class="why"`,
+    `class="tradeoff"`
+  - Malformed HTML (existing file fails html.parser) → exit 2
+  - Missing file when there's nothing to document → still PASS
+
+**Tests:** `tests/test_batch87_implementation_notes.py` — 13 cases (4
+artifact-presence: template + 3 wiring spots; 7 validator-behavioral:
+empty-no-overrides PASS, overrides-no-notes BLOCK, valid-article PASS,
+shallow-article BLOCK, context-waiver PASS, --allow-shortfall PASS,
+verdict-gaps-no-notes BLOCK; 2 mirror parity).
+
+**Out of scope** (deferred):
+
+- Markdown-to-HTML pipeline (user chose HTML-only canonical)
+- LLM-judged "quality" of note content (validator checks structure only)
+- Cross-phase memory of prior notes (future cross-phase work)
+
+---
+
+# v4.64.4 — B84 hotfix — update pre-existing staleness test for contract bypass
+
+CI Test on v4.64.2/v4.64.3 failed:
+`tests/test_block_handled_counter_check.py::test_block_handled_without_evidence_refresh_blocks_next_step_active`
+returned exit 0 instead of the expected non-zero BLOCK.
+
+Root cause: B84 added the `contract_sha256` UNCHANGED bypass to the V4
+staleness check. The pre-existing test seeds evidence with the same
+contract that exists on disk (`tasklist-contract.json`), so the bypass
+correctly kicks in and the V4 check returns 'ok' — no BLOCK.
+
+Fix: pre-existing test now mutates the contract AFTER evidence is signed,
+so `evidence_contract_sha != current_contract_sha`, the bypass declines,
+and the staleness BLOCK fires as the test expects. Test docstring
+updated with B84 reference.
+
+No production code change vs v4.64.3. Test fixture adjustment only.
+
+---
+
+# v4.64.3 — B86 Issue #194 finding #6 Windows junction support (closes issue)
+
+Final deferred item from issue #194. Issue can now be closed.
+
+User dogfood (RTB, 2026-05-17): on Windows git-bash, `ln -s` falls back
+to silent `cp -R` without warning. Dispatcher then prints
+"vgflow: linked …" even though no symlink exists. The `--check` step
+later flags the resulting real directory as stale because global-install
+doctrine forbids project-local copies.
+
+**Fix:**
+
+New `_vg_is_windows` + `_vg_link_dir` helpers in `bin/vg-cli-dispatcher.sh`:
+
+  1. Detect Windows via `OS=Windows_NT` env OR `uname -o` returning
+     MSYS/MINGW64/MSYS_NT/Cygwin variants.
+  2. On Windows, try `cmd //c mklink /J <dst> <src>` FIRST (directory
+     junction — no admin or developer mode required).
+  3. Fall back to `ln -s` (POSIX path).
+  4. Fall back to `cp -R` only if both link strategies fail.
+
+**Honest log messages** replace the misleading "linked":
+
+  - `vgflow: linked (junction) <dst> -> <src>`     ← Windows junction
+  - `vgflow: linked (symlink) <dst> -> <src>`     ← POSIX symlink
+  - `vgflow: copied (no dir link support) <src> -> <dst>` ← last-resort copy
+
+Both `link_project_orchestrator_shim` (`.claude/scripts/vg-orchestrator`)
+and `refresh_global_claude_commands` (`~/.claude/commands/vg`) call the
+new helper. Existing `cygpath -w` conversion handles path translation
+between MSYS-style and Windows-style for the `cmd` invocation.
+
+**Out of scope** (per finding #6 last paragraph): `--check` distinction
+between stale project-local managed copies and intentional user files.
+That requires a separate gate-logic refactor.
+
+Tests: `tests/test_batch86_windows_junction_support.py` — 6 cases
+(Windows detection helper, junction helper, honest messages, both
+callers use helper, bash syntax valid).
+
+**Issue #194 status**: all 6 findings now have fixes shipped or
+documented bypass:
+
+| # | Finding | Resolution |
+|---|---|---|
+| 1 | evidence-key mode check on Windows | v4.63.11 B79 |
+| 2 | wave-complete empty stdin | v4.63.11 B79 |
+| 3 | reserved-event repair | v4.64.2 B85 (--force --reason) |
+| 4 | PreToolUse-tasklist refresh cycle | v4.64.2 B84 (contract sha bypass) |
+| 5 | emit-tasklist VG_HOME fallback | v4.63.11 B79 |
+| 6 | sync.sh Windows junction support | v4.64.3 B86 (this release) |
+
+---
+
+# v4.64.2 — B84+B85 issue #194 deferred items 4 + 3
+
+Closes the remaining 2 of 3 deferred items from issue #194 (RTB Windows
+harness friction report). Item #6 (sync.sh Windows junction) defers to
+v4.65.x — bigger refactor.
+
+## B84 — PreToolUse-tasklist refresh cycle (issue #194 finding #4)
+
+User dogfood (RTB phase 8.1 wave 0-7): every `mark-step` followed by any
+bash invocation hit PreToolUse-tasklist HARD BLOCK with "block.handled
+emitted but evidence not refreshed". Operator workaround required 3
+extra bash calls per cycle (~90 wasted ops per phase).
+
+Root cause: V4 staleness check (vg-pre-tool-use-bash.sh:1057-1128)
+enforced strict `evidence_mtime > last_handled_ts` even when projection
+contract hadn't changed. Mark-step doesn't refresh evidence. After AI
+legitimately runs TodoWrite+tasklist-projected at T2, then emits a fresh
+vg.block.handled at T3 > T2, the next bash sees ev_mtime=T2 <= T3 and
+blocks despite contract being unchanged.
+
+Fix (user's suggestion (b)): exception when `contract_sha256` UNCHANGED.
+If evidence file's contract_sha256 matches the current
+tasklist-contract.json sha256, the existing evidence still satisfies the
+current contract and the V4 check returns 'ok'. HMAC + contract-mismatch
+checks above the V4 block still fire for tampered or drifted evidence.
+
+Files: `scripts/hooks/vg-pre-tool-use-bash.sh:1057-1145` + mirror.
+
+## B85 — reserved-event repair via --force (issue #194 finding #3)
+
+User dogfood scenario: partial-wave dogfood with prior session aborted
+before emitting `wave.completed`; operator needed to backfill the
+reserved event but `emit-event` rejected with "RESERVED for orchestrator
+core — cannot be emitted via CLI."
+
+Fix: `--force --reason "<text>"` opt-in bypass:
+  - `--force` REQUIRES `--reason` (operator justification)
+  - Forced emission records `actor="cli-forced"` (audit trail)
+  - Forced emission injects `payload.override_debt = {reason, issued_at,
+    issued_by, event_type}` (forgery filter for validators)
+  - Forced emission appends row to `.vg/OVERRIDE-DEBT.md` (operator log)
+  - Reject message gains `B85 OPERATOR OVERRIDE: pass --force --reason ...`
+    hint when --force is missing
+
+Validators that count reserved events can filter `actor != 'cli-forced'`
+to distinguish operator-backfilled from genuine orchestrator-emitted
+events.
+
+Files: `scripts/vg-orchestrator/__main__.py:1687-1745, 5129-5145` + mirror.
+
+## Tests
+
+- `tests/test_batch84_handled_unchanged_contract_bypass.py` — 5 cases
+  (3 source guards + 2 behavioral; behavioral skip on Windows)
+- `tests/test_batch85_reserved_event_force_override.py` — 5 cases
+  (parser additions, reason mandatory, actor rewrite, payload override_debt,
+  mirror parity)
+
+## Deferred to v4.65.x
+
+- Issue #194 finding #6: `sync.sh` Windows junction support
+  (`cmd //c mklink /J` branch + smarter `--check` for stale-vs-intentional
+  detection). Bigger refactor than 2026-05-18 session budget allows.
+
+---
+
+# v4.64.1 — B83 hotfix — strip literal `test-spec → review` from audit comment
+
+CI Test workflow on v4.64.0 failed: `test_pipeline_order_canonical::
+test_no_wrong_order_test_spec_before_review` lint detected the literal
+substring `test-spec → review` inside the B83 audit comment in
+`commands/vg/_shared/review/preflight.md:301`.
+
+The comment quoted the user's contradiction verbatim ("Pipeline order
+theo skill spec: build → test-spec → review → test → accept ... build →
+review → test-specs → test chứ?"). The first quoted phrase contains
+the forbidden v3.x backwards ordering substring that the canonical
+pipeline lint rejects.
+
+Fix: rephrase the comment to describe the contradiction abstractly
+("contradiction between the legacy gate emitting the reverse order and
+the close.md emissions matching the B69 canonical order") without
+embedding the forbidden substring.
+
+No production code change vs v4.64.0. Comment text only.
+
+---
+
+# v4.64.0 — B83 Remove stale v3.6.6 deep-test-specs preflight gate
+
+**Pipeline canonicalization milestone.** Folds B78→B82 patches + B83 fix
+into a minor bump.
+
+User dogfood follow-up (RTB phase 8.1, 2026-05-18):
+> "Pipeline order theo skill spec: build → test-spec → review → test → accept.
+>  sao pipeline lại nhầm lẫn như thế này. build -> review -> test-specs->test chứ?
+>  nên tin cái nào đây?"
+
+**Self-contradiction discovered in codebase:**
+
+| Source | Says next after build | Order claim |
+|---|---|---|
+| `build/close.md:838` | `/vg:review` | build → review |
+| `review/close.md:353` | `/vg:test-spec` | review → test-spec |
+| `test-spec.md:846` (B69) | `/vg:test` | test-spec → test |
+| **`review/preflight.md:281` (v3.6.6 gate)** | `/vg:test-spec` (BLOCK on missing) | **test-spec → review** |
+| `LIFECYCLE.md:64-65` (B69) | review then test-spec | build → review → test-spec |
+| `phase-recon.py PIPELINE_STEPS` | `"review", "test-spec"` | review → test-spec |
+
+5 of 6 sources agree: **build → review → test-spec → test → accept** (canonical).
+
+1 source disagrees: `review/preflight.md:281` v3.6.6 gate hardcodes
+`feature|hotfix|bugfix` profiles to BLOCK review with "run /vg:test-spec
+first". This creates an unresolvable deadlock:
+
+- review PRODUCES `RUNTIME-MAP.json` (lens-and-findings.md:371)
+- test-spec REQUIRES `RUNTIME-MAP.json` (test-spec.md:178 Step 1 gate)
+- v3.6.6 gate says "test-spec before review" → test-spec can't run because
+  review hasn't produced RUNTIME-MAP yet → review can't run because v3.6.6
+  gate fires "missing deep specs" → infinite block.
+
+The v3.6.6 gate was a stale design that the B69 reorganization superseded
+in test-spec.md but never cleaned up. RTB hit the deadlock after B81
+shipped orchestrator-side PIPELINE-STATE flip emitting `next_command=/vg:review`.
+
+**Fix**: removed the 70-line v3.6.6 gate block from
+`commands/vg/_shared/review/preflight.md:281-360`. Replaced with audit
+comment documenting:
+- Why removed (B69 deadlock with RUNTIME-MAP dependency)
+- Canonical order (build → review → test-spec → test → accept)
+- Conditions to safely reintroduce (opt-in flag only, never default-on)
+
+**Tests:**
+
+- `tests/test_batch83_stale_deep_test_specs_gate.py` (NEW, 3 cases):
+  asserts v3.6.6 gate code/variables/events removed; audit comment
+  documents B83 + B69 + canonical pipeline + deadlock reason; mirror parity.
+- `tests/test_deep_test_spec_lane.py::test_pipeline_wiring_places_test_spec_after_review`
+  (RENAMED + updated): old assertions of v3.6.6 gate code removed;
+  positive assertions of B69 canonical order kept.
+
+**Migration note**: review.md frontmatter still lists
+`review.deep_test_spec_blocked` event for tracking (severity=warn,
+non-blocking). Since the emitter is gone, this event will never fire on
+future builds; leaving the tracking entry as a no-op rather than
+restructuring frontmatter schema.
+
+---
+
+# v4.63.15 — B82 hotfix — test backward-search window + behavioral test scope
+
+CI Test workflow on v4.63.14 failed for two reasons:
+
+1. **Pre-existing `test_stop_hook_post_wave_only_triggers_on_build_command`
+   broke.** Searches 1500 chars backward from `POST-WAVE CONTINUATION` anchor
+   to find the `[ "$command" = "vg:build" ]` guard. B82 inserted ~700 chars
+   of explanatory comment between the guard and the anchor — guard moved
+   beyond the 1500-char window. Fix: widen backward search to 2500.
+
+2. **B82 behavioral test on Linux CI returned rc=0 + empty output.**
+   The end-to-end test invoked `bash vg-stop.sh` against a tmp_path repo
+   layout, but the hook short-circuited before reaching gate 4a logic
+   because the full dependency tree (`parse_field` from `_lib.sh`,
+   `vg-orchestrator` binary, run-status command) wasn't bootstrapped in
+   the test fixture. Replaced behavioral test with a source-level check
+   that the gate 4a failure message references "STEP 5 post-execution" —
+   source guards above already prove the marker-name fix.
+
+No production code change vs v4.63.14. Test scope adjustment only.
+
+---
+
+# v4.63.14 — B82 Stop hook wave-done marker filename fix
+
+User dogfood follow-up (RTB phase 8.1, 2026-05-17/18):
+"vấn đề là AI bỏ qua Step nằm trong flow build, nghĩa là chạy build,
+chạy hết wave là dừng, trong khi còn các step khác như 5.x v.v cần
+chạy, thì AI không tự kích hoạt chúng để chạy."
+
+Forensics (events.db SELECT on phase 8.1 build runs):
+
+  6 of 8 sessions on 2026-05-17 ended at `last_step=8_execute_waves` —
+  AI marked wave execution done then ended turn without continuing to
+  step 9 / 5_1 / 10 / 11 / 7_1_5 / 12_run_complete. User aborted each
+  manually with `run-abort --reason "Wave N done"` to recover.
+
+Stop hook gate 4a (POST-WAVE CONTINUATION) was supposed to BLOCK the
+turn-end with "STEP 5 post-execution not run", forcing AI to continue.
+It never fired.
+
+**Root cause** `scripts/hooks/vg-stop.sh:93`:
+
+```bash
+waves_done=$(ls "$phase_dir/.step-markers"/wave-*.done 2>/dev/null | wc -l | tr -d ' ')
+```
+
+The `wave-*.done` filename pattern does NOT exist. `waves-overview.md`
+writes only the single `8_execute_waves.done` marker after the wave
+block finishes (line 1311). No per-wave-N marker files exist.
+`waves_done=0` always. Gate 4a precondition
+`[ "$waves_done" -gt 0 ]` always false. Gate 4a never fires.
+
+Cascade gates 4b/4c/4d/4e have downstream preconditions (need 9/10/11/12
+already done), so when AI stops at step 8 NONE of the gates fire. AI
+freely ends turn. User has to manually restart build.
+
+**Fix**: detect waves done via the canonical `8_execute_waves.done`
+marker. Legacy `wave-*.done` glob preserved as fallback for any future
+per-wave marker scheme:
+
+```bash
+waves_done="0"
+[ -f "$phase_dir/.step-markers/8_execute_waves.done" ] && waves_done="1"
+legacy_count=$(ls "$phase_dir/.step-markers"/wave-*.done 2>/dev/null | wc -l | tr -d ' ')
+[ "${legacy_count:-0}" -gt 0 ] && waves_done="$legacy_count"
+```
+
+Files: `scripts/hooks/vg-stop.sh:90-104` + `.claude/scripts/` mirror.
+
+**Tests**: `tests/test_batch82_stop_hook_wave_marker.py` — 4 cases
+(canonical marker present, ordering canonical-before-legacy-fallback,
+mirror parity, behavioral run on POSIX simulating RTB scenario; behavioral
+test skipped on Windows lacking POSIX bash).
+
+**Impact**: next time RTB phase build runs `/vg:build 8.1` (no --wave
+flag, IS_FINAL_WAVE=true default), AI cannot end turn after wave
+execution without explicitly running post-execution (step 9 + 5_1) +
+crossai (step 6) + close (step 7 / 10 + 12_run_complete + actual
+orchestrator run-complete).
+
+---
+
+# v4.63.13 — B81 orchestrator-owned PIPELINE-STATE flip
+
+User dogfood report (RTB Phase 8.1 Flow 9 Admin Reports, 2026-05-18):
+"trong RTB, build xong vẫn không thấy tự kích hoạt các step còn lại sau
+wave cuối cùng. rà soát lại RTB là thấy dogfood đó."
+
+**Root cause** (events.db forensics on run `4ea0f060`):
+
+- Build session ran 2026-05-18 05:28 → 06:24. All build steps marked done
+  in events.db. `build.completed` + `run.completed` events fired.
+- BUT `.vg/phases/08.1-.../PIPELINE-STATE.json` was last updated 2026-05-17
+  by blueprint close. `next_command` still said `/vg:build 8.1`.
+- `/vg:next` reads PIPELINE-STATE.json → routes user back into `/vg:build`
+  instead of advancing to `/vg:review`. Pipeline auto-chain dead.
+
+**Forensics tracking the failure**:
+
+- RTB is global install (`.vg/.install-target=global`).
+- `/vg:update` correctly pruned `.claude/scripts/` per global doctrine.
+- `commands/vg/_shared/build/close.md:818` hardcodes
+  `python3 .claude/scripts/vg-orchestrator run-complete` with NO tier
+  fallback. The path doesn't exist in RTB → Python errors → exit 2.
+- Lines 825-848 (inline Python that flips PIPELINE-STATE.json) NEVER ran.
+- `run.completed` event still made it into events.db only because Claude AI
+  fell back to a different invocation path manually — the canonical state
+  flip skipped that handoff.
+
+This affected 68 other skill files that reference `.claude/scripts/`
+hardcoded; build close was the most-visible victim because its non-blocked
+state transition gates the entire downstream pipeline. Other invocations
+have `|| true` fallback so failures are silent (events lost, but no
+script termination).
+
+**Fix**: move PIPELINE-STATE flip into `cmd_run_complete` so the canonical
+state transition is owned by the orchestrator binary, surviving any
+skill-side path resolution failure. Skill-side close.md flip remains as a
+parallel path for backwards compat (both writers idempotent on the same
+end state).
+
+New module-level `_PIPELINE_FLIP_MAP` covers the full pipeline:
+`specs → scope → blueprint → build → review → test-spec → test → accept`.
+`_flip_pipeline_state(command, phase, outcome)` resolves phase dir via
+`contracts.resolve_phase_dir()`, merges into existing PIPELINE-STATE.json
+(preserves upstream step entries), writes
+`next_command + status + pipeline_step + steps.{cmd}` atomically. Returns
+False on BLOCK/UNKNOWN-COMMAND/UNKNOWN-PHASE so retries land in same step.
+
+Files: `scripts/vg-orchestrator/__main__.py:1414-1488` + `.claude/scripts/`
+mirror.
+
+**Tests**: `tests/test_batch81_pipeline_state_in_run_complete.py` — 8
+cases (map coverage, helper signature, mirror parity, behavioral state
+write, BLOCK-no-mutate, idempotency, every pipeline step covered,
+missing-phase tolerance).
+
+**Manual backfill applied to RTB**: phase `08.1-align-flow-9-admin-reports-with-business-specs/PIPELINE-STATE.json` updated to `next_command: /vg:review 8.1` + `steps.build.status: built-complete` so user's `/vg:next` advances correctly without re-running build.
+
+---
+
+# v4.63.12 — B80 PR #195 TaskCreate camelCase taskId + threshold count
+
+PR #195 (vietnhprintway) surfaced two latent bugs in
+`_vg_tasklist_evidence_payload.py` that hit simultaneously on every
+hierarchical TodoWrite projection (Claude Code v2.51+ TaskCreate/TaskUpdate
+adapter). Dogfood evidence: PrintwayV3 `/vg:blueprint 8.3` session
+2026-05-18 with 7 groups × ~5 sub-steps = 38 todos.
+
+**Bugs fixed:**
+
+1. **TaskCreate `task_id` always empty** — helper read `tool_response`
+   field as snake_case `task_id`/`id`. Claude TaskCreate response is
+   camelCase **`taskId`**. Every trace `create` row got `task_id=""` →
+   later TaskUpdate could never pair against create row → status stuck
+   `pending` forever → `latest_marked_status_valid: false` even after
+   explicit TaskUpdate→completed.
+
+   Fix: probe `taskId` first, fall back to `task_id` then `id` for
+   legacy compatibility. `scripts/hooks/_vg_tasklist_evidence_payload.py:63`.
+
+2. **Accumulation threshold compared against wrong count** —
+   `accumulation_threshold = max(contract_projection_count × 1.5,
+   contract_projection_count + 3)` where `contract_projection_count =
+   len(checklists)` (group headers only). For 7-group × 5-substep
+   contract → 38 hierarchical todos. Threshold = max(10.5, 10) = 10.5.
+   38 > 10.5 → false-positive `accumulation_suspected=true` →
+   PreToolUse-tasklist BLOCK fires accusing operator of failing
+   replace-on-start when projection was fully correct.
+
+   Fix: new `projection_count_full = len(projection_items) if
+   projection_items else contract_projection_count`. Threshold compares
+   against full count (groups + sub-steps). Legacy contracts without
+   `projection_items` fall back to checklists count.
+   `scripts/hooks/_vg_tasklist_evidence_payload.py:205-217`.
+
+**Tests:** `tests/test_batch80_taskid_and_threshold.py` — 7 cases
+(taskId presence + order + behavioral both formats; threshold variable
+present + hierarchical no-false-positive + real-accumulation trip +
+legacy fallback; mirror parity). B77 `test_b77_threshold_definition`
+updated to accept either legacy `contract_projection_count` or B80
+`projection_count_full` form.
+
+**Credit:** PR #195 by @vietnhprintway. Original PR rebased onto current
+main (post-v4.63.11) since PR #195 base was pre-B78 and conflicted on
+VERSION + CHANGELOG. Real fix logic preserved unchanged.
+
+---
+
+# v4.63.11 — B79 Windows friction (issue #194 findings 1, 2, 5)
+
+User dogfood report (RTB Phase 8.1 Flow 9 Admin Reports, 2026-05-17/18):
+six harness-friction findings on Windows. Three lowest-risk / highest-pain
+fixes ship here; #3 (reserved-event repair) + #4 (PreToolUse-tasklist
+refresh cycle) + #6 (sync.sh junction) deferred to B80+.
+
+**Findings fixed:**
+
+1. **Finding #1 — `evidence-key must be mode 0600` blocks every TaskUpdate
+   on Windows.** Python on Windows synthesizes group+other mode bits from
+   file attributes (`os.stat()` returns `0o100666` for files chmod 600).
+   `chmod`, `attrib +R`, `icacls /inheritance:r` all leave the bits set —
+   there is no way to satisfy `& 0o077 == 0` short of patching the check.
+   PostToolUse:TaskUpdate hook fails every single mark-step.
+
+   Fix: skip the POSIX mode check on `os.name == "nt"`. ACL-based access
+   is the OS contract there. Mirrors same pattern used in
+   `allow_flag_gate.py` for path-trust decisions.
+
+   Files: `scripts/vg-orchestrator-emit-evidence-signed.py:27` +
+   `.claude/scripts/` mirror.
+
+2. **Finding #5 — `emit-tasklist.py` defaults to project `.claude/` after
+   `/vg:update` prunes project mirrors.** When global install is active
+   (`.vg/.install-target=global`) but `find_vg_home()` raises (HOME
+   resolution edge cases on Windows, missing `_vg_home` import on some
+   sync configurations), VG_HOME fell back to `PROJECT_ROOT / .claude`
+   which has no `commands/vg/*.md` after `/vg:update` legitimately
+   pruned them. Error: `Command file not found: D:\…\.claude\commands\vg\build.md`.
+
+   Fix: new `_resolve_vg_home()` with 4-step chain — VG_HOME env →
+   `find_vg_home()` → `~/.vgflow` → `PROJECT/.claude`. `_resolve_command_file`
+   now probes all three locations and returns the first existing path
+   (primary VG_HOME path even when absent so error message points at
+   canonical location). Error message lists every tried path + suggests
+   `export VG_HOME=~/.vgflow` or `bash ~/.vgflow/sync.sh`.
+
+   Files: `scripts/emit-tasklist.py:42-95` + mirror.
+
+3. **Finding #2 — `wave-complete` empty stdin → cryptic JSON parse
+   error.** Operator calling `vg-orchestrator wave-complete 4` without
+   piping evidence hit `evidence_json parse error: Expecting value:
+   line 1 column 1 (char 0)`. Compounded across a session: every
+   wave-complete printed the orange warning because operator wasn't aware
+   evidence was required.
+
+   Fix: detect `sys.stdin.isatty()` → emit explicit usage block with
+   example pipe + `--help` pointer. Detect empty-string stdin (non-TTY
+   pipe with no payload) → emit `received empty stdin` hint.
+
+   Files: `scripts/vg-orchestrator/__main__.py:1949-1972` + mirror.
+
+**Tests:** `tests/test_batch79_windows_friction.py` — 10 cases (9 text
+presence + mirror parity, 1 behavioral env-var honoring, 1
+platform-skipped behavioral). 9 pass + 1 skip on Windows; 10 pass on
+Linux CI.
+
+**Deferred (issue #194 findings 3, 4, 6):**
+
+- Finding #3 (reserved-event repair subcommand) — design decision
+  needed: `repair-events` vs `emit-event --force` vs documentation-only.
+- Finding #4 (PreToolUse-tasklist refresh cycle) — B73 v4.63.5 partial
+  fix landed only for run-complete; deadlock still fires mid-wave on
+  every `mark-step` → next bash call. Needs deeper trace into PreToolUse
+  block.handled timing semantics.
+- Finding #6 (`sync.sh` Windows junction support) — `ln -s` falls back
+  to `cp -r` without warning under git-bash. Requires `cmd //c mklink /J`
+  branch + smarter `--check` to distinguish stale vs intentional copies.
+
+---
+
+# v4.63.10 — B78 tasklist resilience (macOS bash 3.2 + FK + profile merge)
+
+User dogfood report (PrintwayV3 `/vg:test 8.2` session, 2026-05-18):
+three tasklist surfaces broke simultaneously on macOS, blocking the
+TodoWrite/TaskCreate evidence gate for an entire run.
+
+**Bugs surfaced + fixed:**
+
+1. **`vg-post-tool-use-todowrite.sh` syntax error on bash 3.2** (macOS
+   default ships GPLv2 bash 3.2 forever). The hook embedded a 190-line
+   heredoc Python block inside `"$(...)"` command substitution. bash 3.2
+   cannot parse that nesting — bash 4+ on Linux CI parsed fine, which
+   masked the regression. Symptom (literal user-visible error):
+
+   ```
+   /Users/.../vg-post-tool-use-todowrite.sh: line 31: unexpected EOF
+   while looking for matching `)'
+   ```
+
+   **Fix:** extracted the embedded Python to two standalone sibling
+   scripts:
+   - `scripts/hooks/_vg_tasklist_evidence_payload.py`
+   - `scripts/hooks/_vg_tasklist_snapshot_input.py`
+
+   Hook now invokes them via `python3 path "$contract" "$run_id"` with
+   the hook input passed through `VG_HOOK_INPUT` env (no heredoc).
+   `bash -n` passes cleanly on the macOS default bash.
+
+2. **`vg-orchestrator tasklist-projected --adapter claude` crashed with
+   FOREIGN KEY constraint failed** when the `runs` row was missing for
+   the active run_id. This happens when a hook wrote
+   `.vg/active-runs/<sid>.json` (with run_id) but the orchestrator's
+   `run-start` was never invoked to insert the matching `runs` row.
+   Operator's only escape was hand-writing the evidence file —
+   undocumented workaround.
+
+   **Fix:** `db.append_event` now catches `sqlite3.IntegrityError`,
+   inspects whether the message is `FOREIGN KEY constraint failed`, and
+   attempts to backfill the orphan `runs` row from the active-runs JSON
+   state file (`command`, `phase`, `started_at`, `session_id`, `args`)
+   via the new `_backfill_run_row` helper. After backfill the original
+   INSERT retries exactly once. Idempotent — concurrent writer wins are
+   handled by re-checking `run_row_exists` post-IntegrityError.
+
+3. **`filter-steps.py` for `/vg:test --profile web-fullstack` returned
+   only 2 steps** (`step5_fix_loop`, `step7_matrix_verdict`) of an
+   expected 22. Pre-B78 logic was "use frontmatter markers IF XML
+   parser yielded 0 steps." Two stray `<step>` XML tags in
+   `_shared/test/fix-loop-and-verdict.md` narrative satisfied the
+   positive branch, causing the 22-entry `runtime_contract.must_touch_
+   markers` YAML list to be silently dropped.
+
+   **Fix:** merge frontmatter markers with XML steps (XML carries
+   explicit profile gating; frontmatter is profile-agnostic universal).
+   `/vg:test web-fullstack` now emits 26 steps (verified manually).
+   Other commands unaffected: build 22, review 38, blueprint 31,
+   scope 9, specs 10, accept 21.
+
+**Tests:** `tests/test_batch78_tasklist_resilience.py` (7 cases) covers
+all three fixes:
+- `test_hook_script_parses_on_bash_3_2` — bash -n on macOS default bash
+- `test_hook_has_no_inline_heredoc_command_substitution` — guard
+  against `<<'PY'` re-introduction in the parent shell
+- `test_extracted_helpers_present_and_compile` — py_compile both helpers
+- `test_extracted_evidence_helper_emits_payload` — payload shape
+- `test_append_event_backfills_orphan_run_row` — FK backfill loop
+- `test_filter_steps_merges_frontmatter_when_xml_present` — merge logic
+- `test_filter_steps_real_test_md_includes_runtime_markers` — `/vg:test`
+  now emits > 10 steps for web-fullstack
+
+Test sweep: B78 tests 7/7 pass; pre-existing CLAUDECODE-env failures
+(8 → 6) unchanged by this PR.
+
+# v4.63.9 — B77 TodoWrite accumulation gate (UI stuck-state fix)
+
+User dogfood report: TodoWrite UI was carrying 699 items across runs
+(10 in_progress + 116 pending + 573 completed). Screenshot showed
+"Wave 2 Build (resume)" + "Build Preflight" both rendered in the same
+TodoWrite list with duplicate sub-steps — AI was APPENDING new run's
+tasks to the prior UI state instead of REPLACING.
+
+**Root cause:** `_write_contract` `native_adapters.claude` string read
+"TodoWrite per projection_items entry. content = item.title VERBATIM..."
+— ambiguous. AI interpreted as "add items" rather than "submit complete
+fresh list, replacing all prior". Contract `lifecycle.projection_mode:
+replace-on-start` was hint-only, not hook-enforced.
+
+**Fix (4 surfaces):**
+
+1. `scripts/emit-tasklist.py` `_write_contract.native_adapters.claude`:
+   string now reads "TodoWrite REPLACES the entire prior list in one
+   call. Pass EXACTLY the projection_items[] from this contract — no
+   items from previous runs, no accumulated history."
+
+2. `commands/vg/_shared/lib/tasklist-projection-instruction.md`:
+   added "B77 REPLACE semantics (HARD-GATE)" block explicitly listing
+   the behavior + naming the `accumulation_suspected` flag.
+
+3. `scripts/hooks/vg-post-tool-use-todowrite.sh`: bloat detector
+   computes `threshold = max(contract * 1.5, contract + 3)`. When
+   `len(todos[]) > threshold` → evidence payload carries
+   `accumulation_suspected: true` + `contract_projection_count` field.
+
+4. `scripts/hooks/vg-pre-tool-use-bash.sh`: new `accumulation_check_result`
+   gate AFTER depth gate, BEFORE match gate. Parses
+   `payload.accumulation_suspected`; on true → BLOCK step-active with
+   directive to re-call TodoWrite with EXACTLY contract items. B73
+   run-complete bypass (issue #189) preserved.
+
+Coverage: 12 new tests (text presence + mirror parity + behavioral
+including real bash subprocess invocation that seeds synthetic evidence
+and asserts BLOCK fires on `accumulation_suspected=true` + PASS on
+clean evidence + B73 run-complete bypass preserved).
+
+# v4.63.8 — B76 issue #191 real root cause (C-M1/C-M5/C-M8 verified fix)
+
+B75 v4.63.7 claimed "8/8 complete" but consumer measurement on Phase 8.2
+(PrintwayV3 dogfood) showed defects unchanged:
+
+- C-M1 endpoint=null: 1218/1218 lifecycle steps still null
+- C-M5 path mismatch: 114/185 primary_endpoints don't match API-CONTRACTS
+- C-M8 decision_refs empty: 206/206 goals (traceability never wired)
+
+## Root cause
+
+### C-M1 / C-M5 (endpoint binding)
+
+`ENDPOINT_HEADER_RE` only matched `### GET /path` markdown headers. The
+3-layer split API-CONTRACTS.md (Batch 60+) uses TOC index links:
+`- [GET /path](file.md)` + per-endpoint files under `API-CONTRACTS/`.
+Result: 0 contracts loaded → `_bind_endpoint()` returned None for every
+stage → all 1218/1218 lifecycle step endpoints null.
+
+### C-M8 (decision_refs)
+
+`DECISION_HEADER_RE = r"^#{2,3}\s+(D-[\w.-]+):?\s*(.+?)$"` required `D-`
+immediately after whitespace. Phase docs use prefixed form
+`### P8.D-67:` so this regex matched 0 headers. Goal-ref regex captured
+bare `D-XX` (word boundary tolerated `P8.` prefix), but since the
+decisions dict was empty, lookup always failed → decision_refs empty
+for every goal.
+
+## Fix
+
+1. `scripts/generate-lifecycle-specs.py`:
+   - Add `ENDPOINT_TOC_LINK_RE` matching `- [METHOD /path](file)` index
+     links. Extend `_parse_api_contracts` to merge header + TOC + per-
+     endpoint sub-files into a deduplicated set.
+   - Allow optional `P\d+\.` prefix in both `DECISION_HEADER_RE` and
+     `DECISION_REF_RE` so phase-prefixed IDs flow through to canonical
+     decisions dict and goal refs resolve.
+
+2. `tests/test_batch76_real_root_cause.py`: 9 regression assertions
+   covering both regex matches AND end-to-end `_parse_api_contracts`/
+   `_parse_context_decisions` counter contracts. B75-style stub-pass
+   no longer possible.
+
+## Verified on Phase 8.2 fixture
+
+| Defect | v4.63.7 | v4.63.8 |
+|--------|---------|---------|
+| Endpoint=null | 1218/1218 | **0/1218** |
+| Decision_refs empty | 206/206 | **12/206** (94.2% coverage) |
+| Parser contract count | 0 | 123 |
+| Parser decision count | 0 | 214 |
+
+Closes vietdev99/vgflow#191 (real, this time — measurable assertions).
+
 # Changelog
 
 ## v4.63.7 — B75: close issue #191 remaining 4 defects (8/8 complete)

@@ -1411,6 +1411,68 @@ def cmd_run_status(_args) -> int:
     return 0
 
 
+# B81 v4.63.13 — canonical PIPELINE-STATE flip mapping. Owned by orchestrator
+# so the state transition survives skill-side path resolution failures
+# (e.g. global install with `.claude/scripts/` pruned, where skill's hardcoded
+# `python3 .claude/scripts/vg-orchestrator ...` Python invocation fails before
+# the inline PIPELINE-STATE write runs).
+_PIPELINE_FLIP_MAP = {
+    "vg:specs":     {"next": "/vg:scope {phase}",      "status": "drafted",         "step": "specs-complete",      "step_key": "specs"},
+    "vg:scope":     {"next": "/vg:blueprint {phase}",  "status": "scoped",          "step": "scope-complete",      "step_key": "scope"},
+    "vg:blueprint": {"next": "/vg:build {phase}",      "status": "blueprinted",     "step": "blueprint-complete",  "step_key": "blueprint"},
+    "vg:build":     {"next": "/vg:review {phase}",     "status": "executed",        "step": "build-complete",      "step_key": "build", "step_status": "built-complete"},
+    "vg:review":    {"next": "/vg:test-spec {phase}",  "status": "reviewed",        "step": "review-complete",     "step_key": "review"},
+    "vg:test-spec": {"next": "/vg:test {phase}",       "status": "test-specced",    "step": "test-spec-complete",  "step_key": "test-spec"},
+    "vg:test":      {"next": "/vg:accept {phase}",     "status": "tested",          "step": "test-complete",       "step_key": "test"},
+    "vg:accept":    {"next": None,                     "status": "accepted",        "step": "accept-complete",     "step_key": "accept"},
+}
+
+
+def _flip_pipeline_state(command: str, phase: str, outcome: str) -> bool:
+    """B81: write PIPELINE-STATE.json for the phase reflecting `command` done.
+
+    Returns True if state flipped successfully. False if the phase dir or the
+    pipeline mapping is missing — caller treats this as informational, never
+    blocking (skill-side flip remains a parallel path for backwards compat).
+
+    Only flips when outcome == "PASS". Block/partial outcomes leave state as-is
+    so retries land in the same step.
+    """
+    if outcome != "PASS":
+        return False
+    mapping = _PIPELINE_FLIP_MAP.get(command)
+    if not mapping:
+        return False
+    try:
+        phase_dir = contracts.resolve_phase_dir(phase)
+    except Exception:
+        phase_dir = None
+    if phase_dir is None or not phase_dir.is_dir():
+        return False
+    state_path = phase_dir / "PIPELINE-STATE.json"
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else {}
+    except Exception:
+        state = {}
+    now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    state["status"] = mapping["status"]
+    state["pipeline_step"] = mapping["step"]
+    state["updated_at"] = now
+    if mapping["next"]:
+        state["next_command"] = mapping["next"].format(phase=phase)
+        state["next_command_emitted_at"] = now
+    steps = state.setdefault("steps", {})
+    step_entry = steps.setdefault(mapping["step_key"], {})
+    step_entry["status"] = mapping.get("step_status", mapping["status"])
+    step_entry["finished_at"] = now
+    step_entry["updated_at"] = now
+    try:
+        state_path.write_text(json.dumps(state, indent=2), encoding="utf-8")
+        return True
+    except Exception:
+        return False
+
+
 def cmd_run_complete(args) -> int:
     """Verify runtime_contract evidence, emit completion event, clear current-run."""
     current = state_mod.read_current_run()
@@ -1462,6 +1524,12 @@ def cmd_run_complete(args) -> int:
         # DB outcome reflects caller's --outcome (not hardcoded PASS).
         # Contract verdict True ≠ phase goal verdict True.
         db.complete_run(run_id, outcome=caller_outcome)
+        # B81 v4.63.13: flip PIPELINE-STATE.json from the orchestrator so the
+        # state transition survives skill-side path resolution failures
+        # (global install + pruned .claude/scripts). Skill-side close.md
+        # flip still runs as a parallel path for backwards compat — both
+        # writers are idempotent on the same end state.
+        _flip_pipeline_state(command, phase, caller_outcome)
         # v2.5.2 Phase O — release repo-lock if we own it
         lock_token = current.get("lock_token")
         if lock_token and _lock_mod is not None:
@@ -1616,23 +1684,43 @@ def cmd_emit_event(args) -> int:
         return 1
 
     # OHOK-8: block forgery of gate-relevant event types via CLI
+    # B85 v4.64.3 (issue #194 finding #3): --force bypass for operator-driven
+    # backfill (partial-wave dogfood, aborted runs missing terminal events).
     if _is_reserved_event(args.event_type):
-        print(
-            f"⛔ Event type '{args.event_type}' is RESERVED for orchestrator "
-            f"core — cannot be emitted via CLI.\n"
-            f"   Reserved prefixes: {', '.join(RESERVED_EVENT_PREFIXES)}\n"
-            f"   Reserved exact: {', '.join(sorted(RESERVED_EVENT_EXACT))}\n\n"
-            f"   Reserved suffixes: {', '.join(RESERVED_EVENT_SUFFIXES)}\n\n"
-            f"   Rationale (OHOK-8 round-3): CrossAI reviewers found that\n"
-            f"   AI could forge terminal events like build.crossai_loop_complete\n"
-            f"   via `emit-event` CLI → bypass validators that count events.\n"
-            f"   These events must come from the actual code paths (run-start/\n"
-            f"   run-complete/wave-complete/vg-build-crossai-loop.py etc.).\n\n"
-            f"   If you need a custom skill signal, use a non-reserved\n"
-            f"   namespace like `skill.<name>.custom_event` or similar.",
-            file=sys.stderr,
-        )
-        return 2
+        forced = getattr(args, "force", False)
+        reason = getattr(args, "reason", None) or ""
+        if not forced:
+            print(
+                f"⛔ Event type '{args.event_type}' is RESERVED for orchestrator "
+                f"core — cannot be emitted via CLI.\n"
+                f"   Reserved prefixes: {', '.join(RESERVED_EVENT_PREFIXES)}\n"
+                f"   Reserved exact: {', '.join(sorted(RESERVED_EVENT_EXACT))}\n\n"
+                f"   Reserved suffixes: {', '.join(RESERVED_EVENT_SUFFIXES)}\n\n"
+                f"   Rationale (OHOK-8 round-3): CrossAI reviewers found that\n"
+                f"   AI could forge terminal events like build.crossai_loop_complete\n"
+                f"   via `emit-event` CLI → bypass validators that count events.\n"
+                f"   These events must come from the actual code paths (run-start/\n"
+                f"   run-complete/wave-complete/vg-build-crossai-loop.py etc.).\n\n"
+                f"   If you need a custom skill signal, use a non-reserved\n"
+                f"   namespace like `skill.<name>.custom_event` or similar.\n\n"
+                f"   B85 OPERATOR OVERRIDE: pass --force --reason \"<text>\" to\n"
+                f"   bypass + log override-debt. ONLY use for backfilling a\n"
+                f"   reserved event the orchestrator failed to emit itself\n"
+                f"   (e.g. partial-wave dogfood where prior session aborted).",
+                file=sys.stderr,
+            )
+            return 2
+        if not reason.strip():
+            print(
+                "⛔ --force REQUIRES --reason \"<operator justification>\". "
+                "The reason is logged to OVERRIDE-DEBT.md + the event's "
+                "payload.override_debt for post-hoc audit.",
+                file=sys.stderr,
+            )
+            return 2
+        # Force-emit path: rewrite actor + inject override_debt metadata.
+        # Payload override_debt gets merged later (after payload parse).
+        args.actor = "cli-forced"
 
     payload = {}
     if args.payload:
@@ -1654,6 +1742,36 @@ def cmd_emit_event(args) -> int:
         flag_val = getattr(args, flag_name, None)
         if flag_val is not None and payload_key not in payload:
             payload[payload_key] = flag_val
+
+    # B85 v4.64.3: forced reserved-event emission — inject override_debt
+    # metadata into payload + append to OVERRIDE-DEBT.md (best-effort).
+    if getattr(args, "force", False) and _is_reserved_event(args.event_type):
+        reason = getattr(args, "reason", "") or ""
+        ts = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        payload["override_debt"] = {
+            "reason": reason,
+            "issued_at": ts,
+            "issued_by": "cli-forced",
+            "event_type": args.event_type,
+        }
+        try:
+            from pathlib import Path as _P
+            debt_path = _P(os.environ.get("VG_REPO_ROOT", ".")) / ".vg" / "OVERRIDE-DEBT.md"
+            debt_path.parent.mkdir(parents=True, exist_ok=True)
+            if not debt_path.exists():
+                debt_path.write_text(
+                    "# VG Override Debt Register\n\nManaged by vg-orchestrator. "
+                    "/vg:accept verifies clean before approving a phase.\n\n",
+                    encoding="utf-8",
+                )
+            entry = (
+                f"- {ts} `{args.event_type}` run={current['run_id'][:8]} "
+                f"phase={current['phase']} cli-forced reason={reason!r}\n"
+            )
+            with debt_path.open("a", encoding="utf-8") as f:
+                f.write(entry)
+        except Exception:
+            pass
 
     evt = db.append_event(
         run_id=current["run_id"],
@@ -1947,7 +2065,27 @@ def cmd_wave_complete(args) -> int:
             print(f"\033[38;5;208mevidence file read error: {e}\033[0m", file=sys.stderr)
             return 1
     else:
+        # B79 issue #194 finding #2: detect operator forgot to pipe evidence.
+        # TTY + empty stdin → emit explicit usage instead of cryptic JSON parse.
+        if sys.stdin.isatty():
+            print(
+                "\033[38;5;208mwave-complete requires evidence JSON via "
+                "--evidence-file <path> or stdin pipe.\n"
+                "  Example: echo '{\"wave\":N,\"tasks\":[...]}' | "
+                "vg-orchestrator wave-complete N\n"
+                "  See `vg-orchestrator wave-complete --help` for the "
+                "required schema.\033[0m",
+                file=sys.stderr,
+            )
+            return 1
         raw = sys.stdin.read()
+        if not raw.strip():
+            print(
+                "\033[38;5;208mwave-complete received empty stdin. "
+                "Pipe evidence JSON or pass --evidence-file <path>.\033[0m",
+                file=sys.stderr,
+            )
+            return 1
 
     try:
         evidence_data = json.loads(raw)
@@ -5038,6 +5176,18 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Block resolution text (merged into payload as 'resolution')")
     s.add_argument("--block-file", default=None, dest="block_file",
                    help="Path to .vg/blocks/{run_id}/{gate_id}.md (merged into payload)")
+    # B85 v4.64.3 (issue #194 finding #3): operator-driven reserved-event
+    # repair. Use case: partial-wave dogfood where prior session aborted
+    # before emitting `wave.completed`, leaving the orchestrator's
+    # must_emit_telemetry gate stuck. --force lets the operator emit a
+    # reserved event with mandatory --reason logged to OVERRIDE-DEBT.md.
+    # Forced emissions are recorded with actor="cli-forced" and a payload
+    # `override_debt` field so post-hoc audit can tell forged-vs-genuine.
+    s.add_argument("--force", action="store_true",
+                   help="Override RESERVED_EVENT protection (B85). REQUIRES --reason.")
+    s.add_argument("--reason", default=None,
+                   help="Operator justification (mandatory when --force set). "
+                        "Logged to OVERRIDE-DEBT.md + event payload.override_debt.reason.")
     s.set_defaults(func=cmd_emit_event)
 
     s = sub.add_parser(

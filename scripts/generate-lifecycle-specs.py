@@ -87,16 +87,114 @@ GOAL_CLASS_STAGES: dict[str, tuple[str, ...]] = {
 }
 
 
+# B97 v4.69.0 (issue #200): generator-validator alignment. Pre-B97,
+# generator passed goal_class through verbatim from TEST-GOALS markdown.
+# Many goal authors omitted the field for non-mutation goals → validator
+# defaulted to full RCRURDR → 85 of 206 goals BLOCKED with stage-missing.
+# Fix: when goal_class blank but stage-set is determinable, infer it.
+def _infer_goal_class(stages: tuple[str, ...]) -> str:
+    """Reverse-map emitted stage set → canonical goal_class enum.
+
+    Returns empty string when stages don't match any known shape (caller
+    should leave goal_class blank rather than guess).
+    """
+    s = tuple(stages)
+    # Exact match against known stage tuples
+    if s == GOAL_TYPE_STAGES["read-only"]:
+        return "readonly"
+    if s == GOAL_TYPE_STAGES["create-only"]:
+        return "create-only"
+    if s == GOAL_TYPE_STAGES["update-only"]:
+        return "update-only"
+    if s == GOAL_TYPE_STAGES["delete-only"]:
+        return "delete-only"
+    if s == FEATURE_CHAIN_STAGES:
+        return "feature_chain"
+    if s == REQUIRED_STAGES:
+        return "mutation"
+    # Immutable-resource shape (B75: read_before, create, read_after_create only)
+    if s == ("read_before", "create", "read_after_create"):
+        return "create-only"
+    return ""
+
+
+# B94 v4.67.3 (issue #197 F-CAI-09): read-only goal keyword cues. Used to
+# auto-detect read-only goals when `goal_type` not declared explicitly.
+# PrintwayV3 Phase 8.2: 52 goals classified RCRURDR but actually read-only
+# subset (list/display/dashboard with no mutation hints). Auto-detect
+# coerces stages to read-only when title leads with these verbs AND no
+# mutation HTTP verb appears in evidence.
+_READONLY_TITLE_RE = re.compile(
+    r"\b("
+    r"list|display|show|view|render|render the|browse|see|preview|"
+    r"filter|search|sort|paginate|count|tally|dashboard|summary|"
+    r"overview|report|export\s+view|read|fetch|query|inspect|"
+    r"validate.*display|verify.*shown|empty\s+state|error\s+state"
+    r")\b",
+    re.IGNORECASE,
+)
+_MUTATION_TITLE_RE = re.compile(
+    r"\b("
+    r"create|created|creating|add|adding|insert|register|submit|save|"
+    r"update|updating|edit|editing|modify|change|patch|put|"
+    r"delete|deleting|remove|archive|cancel|deactivate|disable|"
+    r"approve|reject|invite|revoke|reset|rollback|"
+    r"upload|import|sync|trigger|publish|send"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def _looks_read_only(goal: dict[str, Any]) -> bool:
+    """B94 v4.67.3 (issue #197 F-CAI-09): heuristic auto-detect for
+    read-only goals when `goal_type` is empty/absent.
+
+    Returns True when:
+      - title matches read-only verb cue (list/display/dashboard/etc.)
+      - AND title has NO mutation verb cue
+      - AND mutation_evidence is empty OR has no HTTP mutation verb
+      - AND no goal_class declared (feature_chain etc. always go RCRURDR)
+    """
+    if goal.get("goal_class"):
+        return False
+    title = str(goal.get("title") or "")
+    if not title:
+        return False
+    if _MUTATION_TITLE_RE.search(title):
+        return False
+    if not _READONLY_TITLE_RE.search(title):
+        return False
+    # Check mutation_evidence has no HTTP mutation verb
+    evidence = " ".join(
+        str(goal.get(k) or "")
+        for k in ("mutation_evidence", "persistence_check")
+    ).upper()
+    has_mut_verb = (
+        "POST " in evidence or " POST" in evidence or
+        "PUT " in evidence or " PUT" in evidence or
+        "PATCH " in evidence or " PATCH" in evidence or
+        "DELETE " in evidence or " DELETE" in evidence
+    )
+    return not has_mut_verb
+
+
 def _stages_for_goal(goal: dict[str, Any]) -> tuple[str, ...]:
     """Derive lifecycle stages.
 
-    Dispatch precedence (B62-pre — audit ID-1):
+    Dispatch precedence (B62-pre — audit ID-1, B94 v4.67.3 — F-CAI-09):
       1. goal_class (NEW dispatch key — feature_chain wins over RCRURDR default)
       2. goal_type (existing dispatch — backward compatible)
-      3. HTTP verb inference from mutation_evidence (legacy fallback)
+      3. B94: read-only AUTO-DETECT from title/body when goal_type empty
+      4. HTTP verb inference from mutation_evidence (legacy fallback)
 
     Without B62-pre fix, AI setting goal_class=feature_chain produced no
     stage change because pipeline read goal_type only.
+
+    B94 v4.67.3 (issue #197 F-CAI-09): PrintwayV3 Phase 8.2 had 52 goals
+    classified default RCRURDR when actually read-only subset
+    (list/display/dashboard). Validator emitted 52 warnings. Auto-detect
+    coerces to read-only stages when title leads with read verbs and
+    evidence has no mutation HTTP verb.
     """
     # B75 v4.63.7 (issue #191 C-M4): immutable resources skip update + delete.
     # Goal authors mark `immutable: true` when the resource cannot be mutated
@@ -118,6 +216,10 @@ def _stages_for_goal(goal: dict[str, Any]) -> tuple[str, ...]:
     # so existing tests and behaviours are not broken by unrecognised types.
     if gtype:
         return REQUIRED_STAGES
+    # B94 v4.67.3: read-only auto-detect from title+evidence cues
+    if _looks_read_only(goal):
+        goal.setdefault("_b94_readonly_autodetected", True)
+        return GOAL_TYPE_STAGES.get("read-only", REQUIRED_STAGES)
     # goal_type absent — infer from HTTP verb hints in mutation_evidence
     evidence = " ".join(
         str(goal.get(k) or "")
@@ -173,6 +275,16 @@ ENDPOINT_RE = re.compile(
 
 ENDPOINT_HEADER_RE = re.compile(
     r"^#{2,4}\s+(GET|POST|PUT|PATCH|DELETE)\s+(/\S+)\s*$",
+    re.MULTILINE,
+)
+# B76 v4.63.8 (issue #191 C-M1/C-M5 real root cause):
+# 3-layer split API-CONTRACTS.md uses TOC links `- [GET /path](file.md)`
+# instead of `### GET /path` headers. Pre-B76 regex matched 0 entries
+# → contracts=[] → _bind_endpoint() returned None for every step
+# → 1218/1218 endpoint=null on consumer side. New pattern matches both
+# index-link and header forms.
+ENDPOINT_TOC_LINK_RE = re.compile(
+    r"^\s*[-*]\s+\[(GET|POST|PUT|PATCH|DELETE)\s+(/\S+)\]\([^)]+\)",
     re.MULTILINE,
 )
 
@@ -346,7 +458,8 @@ def _parse_goal_block(text: str, source: Path) -> dict[str, Any] | None:
     }
 
 
-def _parse_goals(phase_dir: Path) -> list[dict[str, Any]]:
+def _parse_goals(phase_dir: Path,
+                 dropped_log: list[dict[str, str]] | None = None) -> list[dict[str, Any]]:
     """B75 v4.63.7 (issue #191 C-M8): merge BOTH TEST-GOALS/G-*.md (split) AND
     TEST-GOALS.md (flat) sources. Dedup by goal id, split-dir wins when both
     present (split files are the canonical source-of-truth post-Batch-9; the
@@ -355,6 +468,12 @@ def _parse_goals(phase_dir: Path) -> list[dict[str, Any]]:
     Previously: split dir = ANY match → flat file was IGNORED. Caused
     G-201..G-226 to be dropped in Phase 8.2 (split dir had G-001..G-200,
     flat had G-001..G-226). 74 CONTEXT.md decisions absent from coverage.
+
+    B90 v4.66.1 (issue #197 F-CAI-08): when `_parse_goal_block` returns None
+    (heading regex match fails OR id field missing), record diagnostic in
+    `dropped_log` so caller can report which goals were silently skipped.
+    Previously: silent drop. PrintwayV3 Phase 8.2 had 206 headings → 200
+    emitted; the 6 missing (G-221..G-226) were dropped without warning.
     """
     goals_by_id: dict[str, dict[str, Any]] = {}
     order: list[str] = []
@@ -369,6 +488,11 @@ def _parse_goals(phase_dir: Path) -> list[dict[str, Any]]:
                 if gid not in goals_by_id:
                     order.append(gid)
                 goals_by_id[gid] = goal
+            elif dropped_log is not None:
+                dropped_log.append({
+                    "source": str(path),
+                    "reason": "split-file heading regex match failed OR id field missing",
+                })
 
     # 2. Flat TEST-GOALS.md (merge; only ADD missing goals — split-dir wins
     # for duplicates so per-goal split semantics are preserved).
@@ -390,8 +514,32 @@ def _parse_goals(phase_dir: Path) -> list[dict[str, Any]]:
                     order.append(gid)
                     goals_by_id[gid] = goal
                 # else: split-dir version already wins — skip flat.
+            elif dropped_log is not None:
+                dropped_log.append({
+                    "source": f"{flat_path}#{gid_raw}",
+                    "reason": "flat-file goal block parse failed (body present but heading regex did not match _parse_goal_block patterns)",
+                })
 
     return [goals_by_id[gid] for gid in order]
+
+
+def _count_goal_headings(phase_dir: Path) -> dict[str, int]:
+    """B90 v4.66.1 (issue #197 F-CAI-08): count raw `## G-` headings in
+    TEST-GOALS.md + `# G-` headings in TEST-GOALS/G-*.md split files.
+    Caller compares to parsed-goal count to detect silent drops.
+    """
+    counts = {"split_files": 0, "flat_headings": 0, "flat_files_exists": 0}
+    split_dir = phase_dir / "TEST-GOALS"
+    if split_dir.is_dir():
+        counts["split_files"] = len(list(split_dir.glob("G-*.md")))
+    flat_path = phase_dir / "TEST-GOALS.md"
+    if flat_path.is_file():
+        counts["flat_files_exists"] = 1
+        text = _read(flat_path)
+        counts["flat_headings"] = len(re.findall(
+            r"^##\s+(?:Goal\s+)?G-[\w.-]+", text, re.MULTILINE
+        ))
+    return counts
 
 
 def _combined(goal: dict[str, Any]) -> str:
@@ -714,19 +862,73 @@ def _artifact_capture_v2(goal: dict[str, Any]) -> list[dict[str, Any]]:
              "artifact_kind": kind}]
 
 
+def _parse_actor_workflow(goal: dict[str, Any]) -> dict[str, str]:
+    """B92 v4.67.1 (issue #197 F-CAI-02): parse explicit per-stage actor
+    assignments from goal frontmatter.
+
+    Supported form (in body, parsed via _field):
+        actor_workflow:
+          create: requestor
+          update: approver
+          delete: admin
+
+    Or inline:
+        actor_workflow: {create: requestor, update: approver}
+
+    Returns dict mapping stage → actor_id. Empty when not declared.
+    """
+    body = goal.get("body") or ""
+    raw = _field(body, "actor_workflow").strip()
+    if not raw:
+        return {}
+    mapping: dict[str, str] = {}
+    # Inline form `{stage: actor, stage: actor}`
+    if raw.startswith("{") and raw.endswith("}"):
+        inner = raw[1:-1]
+        for piece in inner.split(","):
+            kv = piece.strip().split(":", 1)
+            if len(kv) == 2:
+                mapping[kv[0].strip()] = kv[1].strip()
+        return mapping
+    # Block form: each line `  stage: actor`
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if ":" not in line:
+            continue
+        stage, actor = line.split(":", 1)
+        mapping[stage.strip()] = actor.strip()
+    return mapping
+
+
 def _stage_actor(stage: str, goal: dict[str, Any], actors: list[dict[str, Any]]) -> str:
     """Resolve which actor performs this stage.
 
-    Heuristic:
+    B92 v4.67.1 (issue #197 F-CAI-02): explicit `actor_workflow:` frontmatter
+    overrides keyword heuristics. When declared:
+      actor_workflow:
+        create: requestor
+        update: approver
+        delete: admin
+    each stage's actor is pinned. Falls back to keyword heuristic when not
+    declared (legacy behavior).
+
+    Pre-B92 heuristic kept for goals without explicit workflow:
     - Single actor → that actor for all stages.
-    - update/read_after_update + 'admin'/'approver' words in goal → admin/approver actor.
-    - read_after_create/read_after_update + 'invitee'/'accept' words → invitee actor.
+    - update/read_after_update + 'admin'/'approver' words → admin/approver actor.
+    - read_after_create + 'invitee'/'accept' words → invitee actor.
     - Default → actors[0].
     """
     if not actors:
         return "primary"
     if len(actors) == 1:
         return actors[0]["id"]
+    actor_ids = {a["id"] for a in actors}
+    # B92: explicit workflow declaration wins
+    workflow = _parse_actor_workflow(goal)
+    if stage in workflow and workflow[stage] in actor_ids:
+        return workflow[stage]
     haystack = _combined(goal)
     if stage in {"update", "read_after_update"} and APPROVER_WORDS.search(haystack):
         # Find admin/approver actor
@@ -741,6 +943,20 @@ def _stage_actor(stage: str, goal: dict[str, Any], actors: list[dict[str, Any]])
 
 
 def _fixture_dag(goal: dict[str, Any], actors: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """B92 v4.67.1 (issue #197 F-CAI-06): multi-actor DAG with cross-owner
+    cleanup chain.
+
+    Pre-B92: `owned_resource` depended only on `actors[0]_session`. When a
+    workflow involved sequence (create-by-actor-A → patch-by-actor-B →
+    delete-by-actor-C), each actor's session existed but the resource
+    cleanup chain had no restoration path — cleanup walker couldn't
+    traverse mutations across actor boundaries.
+
+    B92: `owned_resource.depends_on` lists ALL actor sessions involved in
+    mutations (not just the first). When `actor_workflow` declared, the
+    set respects declared mutation stages; otherwise depends on all actor
+    sessions present. Cleanup chain phrased to reverse-traverse mutations.
+    """
     fixtures = [
         {
             "id": f"{actor['id']}_session",
@@ -750,11 +966,36 @@ def _fixture_dag(goal: dict[str, Any], actors: list[dict[str, Any]]) -> list[dic
         }
         for actor in actors
     ]
+    # B92 F-CAI-06: owned_resource depends on ALL mutating actor sessions
+    if fixtures:
+        workflow = _parse_actor_workflow(goal)
+        mutating_stages = ("create", "update", "delete")
+        if workflow:
+            mut_actors = {workflow.get(s) for s in mutating_stages if workflow.get(s)}
+            owned_deps = sorted({f"{a}_session" for a in mut_actors if a})
+            if not owned_deps:
+                owned_deps = [fixtures[0]["id"]]
+        elif len(fixtures) > 1:
+            # Multi-actor goal without explicit workflow → conservatively
+            # depend on ALL sessions so cleanup walker spans the chain.
+            owned_deps = [f["id"] for f in fixtures]
+        else:
+            owned_deps = [fixtures[0]["id"]]
+    else:
+        owned_deps = []
+
     fixtures.append({
         "id": "owned_resource",
         "kind": "resource_or_state_under_test",
-        "depends_on": [fixtures[0]["id"]] if fixtures else [],
-        "cleanup": "delete/deactivate/cancel/rollback or restore original state",
+        "depends_on": owned_deps,
+        # B92 F-CAI-06: cleanup phrased to walk back through any actor
+        "cleanup": (
+            "delete/deactivate/cancel/rollback or restore original state. "
+            "Multi-actor: reverse-traverse mutation chain "
+            "(actor-C delete → actor-B revert patch → actor-A delete)."
+            if len(owned_deps) > 1 else
+            "delete/deactivate/cancel/rollback or restore original state"
+        ),
     })
     if _meaningful(goal.get("dependencies")):
         fixtures.append({
@@ -773,15 +1014,24 @@ def _fixture_dag(goal: dict[str, Any], actors: list[dict[str, Any]]) -> list[dic
     return fixtures
 
 
+# B76 v4.63.8 (issue #191 C-M8 real root cause):
+# Phase decision headers in CONTEXT.md use `### P8.D-67:` form
+# (project-prefixed). Pre-B76 regex only matched bare `D-XX` → 0
+# decisions parsed from P8/P9/P10 phases → decision_refs empty for
+# every goal. Allow optional `P\d+\.` prefix and normalize to the
+# prefixed canonical ID so lookup matches goal references.
 DECISION_HEADER_RE = re.compile(
-    r"^#{2,3}\s+(D-[\w.-]+):?\s*(.+?)\s*$",
+    r"^#{2,3}\s+((?:P\d+\.)?D-[\w.-]+):?\s*(.+?)\s*$",
     re.MULTILINE,
 )
 DECISION_FIELD_RE = re.compile(
     r"^\*\*expected_assertion:\*\*\s*(.+?)(?=^\*\*|\n##|\n#\s+D-|\Z)",
     re.MULTILINE | re.DOTALL,
 )
-DECISION_REF_RE = re.compile(r"\b(D-[\w.-]+)\b")
+# B76 v4.63.8 (issue #191 C-M8): match optional `P\d+\.` prefix so
+# goal references like `P8.D-84` resolve against decisions parsed with
+# the same canonical form.
+DECISION_REF_RE = re.compile(r"\b((?:P\d+\.)?D-[\w.-]+)\b")
 
 
 def _parse_context_decisions(phase_dir: Path) -> dict[str, dict[str, str]]:
@@ -807,12 +1057,59 @@ def _parse_context_decisions(phase_dir: Path) -> dict[str, dict[str, str]]:
     return decisions
 
 
+def _parse_explicit_decision_refs(goal: dict[str, Any]) -> list[str]:
+    """B93 v4.67.2 (issue #197 F-CAI-07): parse explicit `decision_refs:`
+    frontmatter field on goal. Supports inline + block list forms:
+
+        decision_refs: [P8.D-12, P8.D-44]
+        decision_refs:
+          - P8.D-12
+          - P8.D-44
+    """
+    body = goal.get("body") or ""
+    raw = _field(body, "decision_refs").strip()
+    if not raw:
+        return []
+    refs: list[str] = []
+    # Inline `[X, Y, Z]`
+    if raw.startswith("[") and raw.endswith("]"):
+        inner = raw[1:-1]
+        for piece in inner.split(","):
+            piece = piece.strip().strip('"').strip("'")
+            if DECISION_REF_RE.fullmatch(piece):
+                refs.append(piece)
+        return refs
+    # Block: each line `- X`
+    for line in raw.splitlines():
+        line = line.strip().lstrip("-").strip().strip('"').strip("'")
+        if not line or line.startswith("#"):
+            continue
+        if DECISION_REF_RE.fullmatch(line):
+            refs.append(line)
+    return refs
+
+
 def _goal_decision_refs(goal: dict[str, Any], decisions: dict[str, dict[str, str]]) -> list[str]:
-    """Extract D-XX refs from goal text — match against parsed decisions."""
+    """Extract D-XX refs from goal — explicit frontmatter first, then text scan.
+
+    B93 v4.67.2 (issue #197 F-CAI-07): prefer explicit `decision_refs:`
+    frontmatter list when declared. Previously: relied entirely on text-scan
+    regex over goal body. Many goals didn't reference D-XX inline → coverage
+    came out 68.4% on PrintwayV3 Phase 8.2 (162/237 P8.D-XX, below 85%
+    gate). Explicit frontmatter lets blueprint AI bind decisions directly.
+
+    Returns sorted union of explicit + text-scanned references that exist
+    in `decisions`.
+    """
     if not decisions:
         return []
-    haystack = _combined(goal)
     found: set[str] = set()
+    # 1. Explicit frontmatter declaration
+    for ref in _parse_explicit_decision_refs(goal):
+        if ref in decisions:
+            found.add(ref)
+    # 2. Text scan fallback (legacy)
+    haystack = _combined(goal)
     for m in DECISION_REF_RE.finditer(haystack):
         d_id = m.group(1)
         if d_id in decisions:
@@ -820,30 +1117,166 @@ def _goal_decision_refs(goal: dict[str, Any], decisions: dict[str, dict[str, str
     return sorted(found)
 
 
+def _decision_coverage(goals: list[dict[str, Any]],
+                       decisions: dict[str, dict[str, str]]) -> dict[str, Any]:
+    """B93 v4.67.2 (issue #197 F-CAI-07): compute decision coverage % +
+    list unbound decision IDs.
+
+    Returns:
+      total_decisions: phase total (denominator)
+      bound_decisions: count referenced by ≥1 goal
+      coverage_pct: 0-100
+      unbound: list of decision IDs no goal references (first 30)
+      threshold: 85.0 (advisory gate; flips to BLOCK in later batch)
+      passed: coverage_pct >= threshold
+    """
+    if not decisions:
+        return {
+            "total_decisions": 0,
+            "bound_decisions": 0,
+            "coverage_pct": 100.0,
+            "unbound": [],
+            "threshold": 85.0,
+            "passed": True,
+        }
+    referenced: set[str] = set()
+    for g in goals:
+        for ref in _goal_decision_refs(g, decisions):
+            referenced.add(ref)
+    total = len(decisions)
+    bound = len(referenced & set(decisions.keys()))
+    pct = round((bound / total) * 100.0, 1) if total else 100.0
+    unbound = sorted(set(decisions.keys()) - referenced)
+    return {
+        "total_decisions": total,
+        "bound_decisions": bound,
+        "coverage_pct": pct,
+        "unbound": unbound[:30],
+        "unbound_count": len(unbound),
+        "threshold": 85.0,
+        "passed": pct >= 85.0,
+    }
+
+
 def _parse_api_contracts(phase_dir: Path) -> list[dict[str, str]]:
-    """Parse API-CONTRACTS.md → list of {method, path} dicts."""
+    """Parse API-CONTRACTS.md → list of {method, path} dicts.
+
+    B76 v4.63.8 (issue #191 C-M1/C-M5 real root cause):
+    Supports two layouts emitted by /vg:blueprint:
+      (a) flat:     `### GET /api/v1/...` headers (legacy single-file).
+      (b) 3-layer split: TOC index `- [GET /path](file.md)` + per-endpoint
+          markdown files in `API-CONTRACTS/<slug>.md` (Batch 60+).
+    Pre-B76 only matched (a) → P8.2-style index files returned 0 contracts
+    → all step endpoints null. Now matches both and de-duplicates.
+    """
     contracts_path = phase_dir / "API-CONTRACTS.md"
     if not contracts_path.is_file():
         return []
     text = _read(contracts_path)
-    return [
-        {"method": m.group(1), "path": m.group(2)}
-        for m in ENDPOINT_HEADER_RE.finditer(text)
+    found: dict[tuple[str, str], dict[str, str]] = {}
+    for m in ENDPOINT_HEADER_RE.finditer(text):
+        method, path = m.group(1), m.group(2)
+        found[(method, path)] = {"method": method, "path": path}
+    for m in ENDPOINT_TOC_LINK_RE.finditer(text):
+        method, path = m.group(1), m.group(2)
+        found.setdefault((method, path), {"method": method, "path": path})
+    # Also pull from per-endpoint files in API-CONTRACTS/ subdirectory
+    split_dir = phase_dir / "API-CONTRACTS"
+    if split_dir.is_dir():
+        for sub in split_dir.glob("*.md"):
+            sub_text = _read(sub)
+            for m in ENDPOINT_HEADER_RE.finditer(sub_text):
+                method, path = m.group(1), m.group(2)
+                found.setdefault((method, path), {"method": method, "path": path})
+    return list(found.values())
+
+
+_ENTITY_SLUG_RE = re.compile(r"[a-z0-9][a-z0-9_-]+")
+
+
+def _extract_entity_slugs(goal: dict[str, Any]) -> set[str]:
+    """B91 v4.67.0 (issue #197 F-CAI-01): derive entity slugs to anchor
+    endpoint matching. Sources, in order of trust:
+
+      1. goal.primary_endpoints[].path — path segments after `/api/v1/<scope>/`
+         OR `/admin/` (strip resource id placeholders like `:id`, `{id}`).
+      2. goal.title — first 2-3 lowercase tokens that look like resource names.
+      3. goal.mutation_evidence + persistence_check noun phrases.
+
+    Returns a set of candidate slugs (lowercased). Used by `_bind_endpoint`
+    to filter contract candidates to those whose path overlaps with at least
+    one slug — eliminating G-001 (topup review) emitting bindings for
+    `/admin/payment-gateways` or `/admin/legal-entities`.
+    """
+    slugs: set[str] = set()
+    for ep in (goal.get("primary_endpoints") or []):
+        if not isinstance(ep, dict):
+            continue
+        path = str(ep.get("path") or "").lower()
+        for seg in path.split("/"):
+            if not seg or seg in {"api", "v1", "admin", "auth", "public"}:
+                continue
+            # Drop placeholder tokens
+            if seg.startswith(":") or seg.startswith("{"):
+                continue
+            if _ENTITY_SLUG_RE.fullmatch(seg):
+                slugs.add(seg)
+    # Fallback: title-derived slugs
+    if not slugs:
+        title = str(goal.get("title") or "").lower()
+        for word in re.findall(r"[a-z][a-z0-9_-]{2,}", title)[:6]:
+            if word in {"the", "list", "view", "page", "screen", "filter",
+                        "create", "delete", "update", "review", "approve",
+                        "search", "show", "display", "and", "with"}:
+                continue
+            slugs.add(word)
+    return slugs
+
+
+def _normalize_contract_path(path: str, contract_paths: set[str]) -> str:
+    """B91 v4.67.0 (issue #197 F-CAI-04): tolerant path normalization.
+
+    If `path` not in `contract_paths` but a known prefix variant is
+    (e.g. `/admin/credits` ↔ `/api/v1/admin/credits`), return the
+    contract-side variant. Otherwise return path unchanged.
+
+    Common stale-prefix patterns observed in PrintwayV3 Phase 8.2:
+      bare:        /admin/...        → contracts ship /api/v1/admin/...
+      versioned:   /api/v1/admin/... → contracts may ship bare during dev
+    """
+    if path in contract_paths:
+        return path
+    candidates = [
+        f"/api/v1{path}" if path.startswith("/admin/") else None,
+        path.replace("/api/v1", "", 1) if path.startswith("/api/v1/admin/") else None,
+        f"/api/v1{path}" if path.startswith("/auth/") else None,
     ]
+    for c in candidates:
+        if c and c in contract_paths:
+            return c
+    return path
 
 
 def _bind_endpoint(stage: str, goal: dict[str, Any], contracts: list[dict[str, str]]) -> dict[str, str] | None:
     """Match stage to a contract endpoint via heuristic on stage verb + goal text.
 
     B74 v4.63.6 (issue #191 C-M1 / C-M5): record diagnostic on goal when
-    fallback path is taken (means stage couldn't match a goal-specific
-    endpoint, only verb-fallback). Caller surfaces the count for warning
-    after emission. Path validation guards against drifted/stale contracts:
-    if `goal.primary_endpoints[i].path` is set but NOT present in
-    `contracts`, log + skip that endpoint (don't propagate phantom path).
+    fallback path is taken.
+
+    B91 v4.67.0 (issue #197 F-CAI-01 + F-CAI-04 + F-CAI-10):
+      - F-CAI-01 fix: drop verb-only fallback that pulled unrelated mutations.
+        Replace with entity-slug anchored filter. Goals whose entity slugs
+        don't overlap any candidate path → return None (with telemetry tag).
+        Previously G-001 (topup review) got bindings for unrelated
+        payment-gateway PATCH + bank-account DELETE because contracts list
+        contained them and goal had `update`/`delete` stages.
+      - F-CAI-04 fix: tolerant prefix normalization. `goal.primary_endpoints`
+        path of `/admin/credits` resolves to contract `/api/v1/admin/credits`.
+      - F-CAI-10 fix: when contracts list empty, fall back to goal's own
+        primary_endpoints (per stage verb) instead of returning None for
+        every step. Preserves declared endpoints even when API-CONTRACTS.md
+        unparseable.
     """
-    if not contracts:
-        return None
     verb_map: dict[str, tuple[str, ...]] = {
         "create": ("POST",),
         "read_before": ("GET",),
@@ -856,30 +1289,67 @@ def _bind_endpoint(stage: str, goal: dict[str, Any], contracts: list[dict[str, s
     candidates_methods = verb_map.get(stage, ())
     if not candidates_methods:
         return None
+
+    # B91 F-CAI-10: when contracts empty, fall back to goal's own primary_endpoints
+    if not contracts:
+        for ep in (goal.get("primary_endpoints") or []):
+            if not isinstance(ep, dict):
+                continue
+            ep_method = str(ep.get("method") or "").upper()
+            ep_path = str(ep.get("path") or "")
+            if ep_method in candidates_methods and ep_path:
+                goal.setdefault("_b91_endpoint_contracts_empty_count", 0)
+                goal["_b91_endpoint_contracts_empty_count"] += 1
+                return {"method": ep_method, "path": ep_path}
+        return None
+
     contract_paths_set = {c["path"] for c in contracts}
-    # First: try match in mutation_evidence + dependencies + persistence_check text
-    haystack = " ".join(str(goal.get(k) or "") for k in
-                        ("mutation_evidence", "persistence_check", "dependencies", "title"))
-    for c in contracts:
-        if c["method"] in candidates_methods and c["path"] in haystack:
-            return {"method": c["method"], "path": c["path"]}
-    # Second: explicit primary_endpoints[] on goal if path is known in contracts.
+    entity_slugs = _extract_entity_slugs(goal)
+
+    def _path_anchored(path: str) -> bool:
+        """Path must contain ≥1 entity slug from the goal."""
+        if not entity_slugs:
+            return True  # no slugs → can't filter; accept anything (legacy behavior)
+        path_lower = path.lower()
+        return any(slug in path_lower for slug in entity_slugs)
+
+    # First: explicit primary_endpoints[] on goal (normalized) — highest trust.
     for ep in (goal.get("primary_endpoints") or []):
         if not isinstance(ep, dict):
             continue
         ep_method = str(ep.get("method") or "").upper()
         ep_path = str(ep.get("path") or "")
-        if ep_method in candidates_methods and ep_path in contract_paths_set:
-            return {"method": ep_method, "path": ep_path}
-    # Fallback: first contract entry whose method matches.
-    # B74: tag the goal so caller can surface the count of fallback-bindings
-    # as a warning (the user's complaint was 200/200 endpoint=null which
-    # implies BOTH "no match found" AND the fallback path was empty).
+        if ep_method not in candidates_methods or not ep_path:
+            continue
+        normalized = _normalize_contract_path(ep_path, contract_paths_set)
+        if normalized in contract_paths_set:
+            return {"method": ep_method, "path": normalized}
+    # Second: contract matches in text haystack, anchored by entity slugs.
+    haystack = " ".join(str(goal.get(k) or "") for k in
+                        ("mutation_evidence", "persistence_check",
+                         "dependencies", "title"))
     for c in contracts:
-        if c["method"] in candidates_methods:
-            goal.setdefault("_b74_endpoint_fallback_count", 0)
-            goal["_b74_endpoint_fallback_count"] += 1
+        if c["method"] not in candidates_methods:
+            continue
+        if c["path"] not in haystack:
+            continue
+        if not _path_anchored(c["path"]):
+            continue
+        return {"method": c["method"], "path": c["path"]}
+    # Third: entity-slug anchored scan of all contracts (no haystack required).
+    for c in contracts:
+        if c["method"] not in candidates_methods:
+            continue
+        if _path_anchored(c["path"]):
+            goal.setdefault("_b91_endpoint_slug_fallback_count", 0)
+            goal["_b91_endpoint_slug_fallback_count"] += 1
             return {"method": c["method"], "path": c["path"]}
+    # B91 F-CAI-01: drop unconstrained verb-only fallback (was line 954-958
+    # pre-B91). Returning None here preserves entity-anchor invariant —
+    # rather than emitting a binding to an unrelated resource. Caller's
+    # _b91_endpoint_unmatched_count tracks the gap for diagnostics.
+    goal.setdefault("_b91_endpoint_unmatched_count", 0)
+    goal["_b91_endpoint_unmatched_count"] += 1
     return None
 
 
@@ -1105,6 +1575,287 @@ def _step_description(stage: str, goal: dict[str, Any], endpoint: dict[str, str]
     return _DEFAULT_DESCRIPTIONS.get(stage, f"Execute {stage} stage.")
 
 
+# B106 v4.70.0 (UAT bug root-cause investigation): FE form-submit coverage.
+# Pre-B106 pipeline ran FE form submission against real backend ONLY at
+# interactive UAT (STEP 5 accept) — first 4xx/422 catch was always a human.
+# Top UAT failure classes (Explore agent C estimates ~50% catchable):
+#   1. Form 4xx/422 silently swallowed — no page.on('response') capture
+#   2. Success message/toast missing — codegen ignored mutation_evidence keyword
+#   3. Redirect-after-submit broken — no waitForNavigation() assertion
+# Fix: inject network_assertion + success_assertion metadata into lifecycle
+# spec JSON during _step() for mutation stages. vg-test-codegen subagent
+# reads these fields and emits corresponding Playwright code mechanically.
+# verify-fe-form-submit-coverage.py validator BLOCKS at /vg:test + /vg:accept
+# when generated specs miss the assertions.
+_SUCCESS_KEYWORD_RE = re.compile(
+    r"\b(success(?:fully)?|confirmed|created|updated|deleted|redirect(?:ed|s|ing)?|"
+    r"navigat(?:e|ed|es|ing|ion)|goto|toast|message|notification|saved|published|"
+    r"approved|rejected|banner|alert|status|confirmation|brought to)\b",
+    re.IGNORECASE,
+)
+_NAVIGATION_URL_RE = re.compile(
+    r"\b(?:redirect(?:ed|s|ing)?|navigat(?:e|ed|es|ing)|goto|takes you to|"
+    r"brought to)\b[^.\n]{0,40}?(/[\w/{}:.-]+)",
+    re.IGNORECASE,
+)
+
+
+def _extract_success_signals(text: str) -> dict[str, Any]:
+    """B106: parse mutation_evidence (+ success_criteria fallback) for
+    success-feedback signals. Returns dict with:
+      - has_signal: True when any success keyword matches
+      - keywords_matched: list of matched verbs (for diagnostic)
+      - expect_navigation_to: extracted URL pattern (str) OR None
+    """
+    if not text:
+        return {"has_signal": False, "keywords_matched": [], "expect_navigation_to": None}
+    keywords = sorted({m.group(0).lower() for m in _SUCCESS_KEYWORD_RE.finditer(text)})
+    nav_match = _NAVIGATION_URL_RE.search(text)
+    nav_url = nav_match.group(1) if nav_match else None
+    return {
+        "has_signal": bool(keywords),
+        "keywords_matched": keywords,
+        "expect_navigation_to": nav_url,
+    }
+
+
+def _build_network_assertion(stage: str, endpoint: dict[str, str] | None) -> dict[str, Any] | None:
+    """B106 Gate 1: inject page.on('response') capture metadata for mutation
+    stages. Spec consumer (codegen) emits Playwright code that wraps the
+    submit click in waitForResponse + asserts status < 400, OR if 4xx/5xx,
+    requires an error toast be visible. Closes "form 4xx silently swallowed"
+    bug class (Explore C estimate: 18-22% of UAT failures).
+    """
+    if stage not in {"create", "update", "delete"}:
+        return None
+    if not endpoint:
+        return None
+    return {
+        "kind": "response_capture",
+        "endpoint_method": endpoint.get("method"),
+        "endpoint_path": endpoint.get("path"),
+        "assert_status_lt": 400,
+        "on_4xx_5xx_must_render_error_toast": True,
+        "error_toast_selectors": [
+            "[role=alert]",
+            "[data-testid*=error]",
+            ".error-banner",
+            ".form-error",
+            "[class*=Error]",
+        ],
+    }
+
+
+# B110 v4.71.0 (UAT bug catch trilogy — accessibility branch):
+# Inject `a11y_assertion` metadata for stages that exercise rendered UI.
+# Codegen subagent reads this and emits `AxeBuilder({page}).analyze()` +
+# critical/serious filter. Catches missing ARIA labels, color contrast,
+# focus visibility, keyboard nav, screen-reader announcements.
+_A11Y_STAGES = frozenset({
+    "render_initial",
+    "accessibility",
+    "interaction_filter",
+    "interaction_sort",
+    "interaction_paginate",
+    "read_after_create",
+    "read_after_update",
+    "visibility_check",
+    "interaction_chain",
+})
+
+
+# B109 v4.71.2 — visual fidelity gate. When goal has design_ref binding
+# (Figma export, screenshot path, design-normalized manifest entry),
+# codegen MUST emit `expect(page).toHaveScreenshot()` for render-bearing
+# stages. Catches layout drift, padding crush, color rendering, font load
+# failures, image broken — top class of design-vs-impl bugs that human
+# UAT catches.
+
+def _extract_design_refs(goal: dict[str, Any]) -> list[str]:
+    """Parse goal frontmatter for design ref bindings.
+
+    Supported fields (any of):
+      - `design_ref:` — single string or list
+      - `design_refs:` — list
+      - `design:` — alias
+
+    Values may be Figma frame IDs, screenshot paths, or design-normalized
+    slugs. Validator distinguishes by extension.
+    """
+    out: list[str] = []
+    body = goal.get("body") or ""
+    for field in ("design_ref", "design_refs", "design"):
+        raw = _field(body, field).strip()
+        if not raw:
+            continue
+        if raw.startswith("[") and raw.endswith("]"):
+            for piece in raw[1:-1].split(","):
+                p = piece.strip().strip('"').strip("'")
+                if p:
+                    out.append(p)
+        else:
+            for line in raw.splitlines():
+                line = line.strip().lstrip("-").strip().strip('"').strip("'")
+                if line and not line.startswith("#"):
+                    out.append(line)
+    # Dedup
+    seen: set[str] = set()
+    result: list[str] = []
+    for r in out:
+        if r not in seen:
+            seen.add(r)
+            result.append(r)
+    return result
+
+
+_VISUAL_STAGES = frozenset({
+    "render_initial",
+    "read_after_create",
+    "read_after_update",
+    "read_after_delete",
+    "interaction_filter",
+    "interaction_sort",
+    "interaction_paginate",
+    "empty_state",
+    "error_state_4xx",
+    "loading_state",
+    "visibility_check",
+    "interaction_chain",
+})
+
+
+def _build_visual_assertion(stage: str, goal: dict[str, Any]) -> dict[str, Any] | None:
+    """B109: inject visual fidelity assertion when goal has design ref.
+
+    Returns None when stage isn't render-bearing OR goal has no design
+    refs OR `visual_fidelity_waiver: true` declared.
+    """
+    if stage not in _VISUAL_STAGES:
+        return None
+    if str(goal.get("visual_fidelity_waiver") or "").lower() in ("true", "yes", "1"):
+        return None
+    refs = _extract_design_refs(goal)
+    if not refs:
+        return None
+    return {
+        "kind": "playwright_screenshot",
+        "snapshot_name": f"{goal.get('id', 'unknown')}-{stage}",
+        "design_refs": refs,
+        "max_diff_pixel_ratio": 0.02,
+        "max_diff_pixels": 100,
+        "threshold": 0.2,
+        "fullPage": stage in {"render_initial", "empty_state", "error_state_4xx"},
+        "animation_strategy": "disable",
+    }
+
+
+# B111 v4.71.1 — role-swap multi-actor replay. When a goal declares ≥2
+# actors (via _infer_actors_v2 OR explicit actor_workflow), each mutation
+# stage assigned to actor B must be preceded by a role-swap step:
+# either close the actor-A context + open actor-B context, OR call a
+# `loginAs(roleB)` fixture. Without this codegen runs the whole spec as
+# the FIRST actor → role-B-only branches never execute.
+
+def _build_role_swap_assertion(
+    stage: str,
+    goal: dict[str, Any],
+    actor_id: str,
+    actors: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """B111: when goal has multiple actors AND current step's actor differs
+    from prior context, emit role-swap metadata. Codegen translates to
+    `await loginAs('<actor>')` OR `await context.close(); ctx = await
+    browser.newContext(...)`.
+
+    Triggered for stages that perform user-visible actions (mutation +
+    interaction) when there's a multi-actor workflow. Single-actor goals
+    → returns None.
+    """
+    if len(actors) < 2:
+        return None
+    # Only emit on actionable stages — skip read_before stages which
+    # codegen typically runs once at fixture setup
+    if stage not in {
+        "create", "update", "delete",
+        "read_after_create", "read_after_update", "read_after_delete",
+        "visibility_check", "interaction_chain",
+        "cascade_check", "archive_visibility_check",
+    }:
+        return None
+    if not actor_id:
+        return None
+    actor_ids = [a["id"] for a in actors]
+    return {
+        "kind": "role_swap",
+        "active_actor": actor_id,
+        "actors_in_workflow": actor_ids,
+        "swap_strategy": (
+            "preferred: dedicated browser context per actor via "
+            "`browser.newContext()` + `loginAs(<actor>)`. Acceptable: "
+            "single context + logout/login between actors."
+        ),
+        "fixture_hint": f"loginAs('{actor_id}') OR contextFor('{actor_id}')",
+    }
+
+
+def _build_a11y_assertion(stage: str, goal: dict[str, Any]) -> dict[str, Any] | None:
+    """B110: inject a11y assertion metadata for render-bearing stages.
+
+    Returns None when stage doesn't render UI (mutation-only without
+    follow-up read) or when CONTEXT.md declares `a11y_waiver: true`.
+    """
+    if stage not in _A11Y_STAGES:
+        return None
+    # Per-goal opt-out via `a11y_waiver: true` in goal frontmatter
+    if str(goal.get("a11y_waiver") or "").lower() in ("true", "yes", "1"):
+        return None
+    return {
+        "kind": "axe_core_scan",
+        "block_levels": ["critical", "serious"],
+        "include_levels_in_report": ["critical", "serious", "moderate"],
+        "rule_allowlist_path": "axe-allowlist.json",  # optional per-app file
+        "selectors_focus": (
+            "main, [role=main], form, [role=dialog], [role=alert]"
+        ),
+    }
+
+
+def _build_success_assertion(stage: str, goal: dict[str, Any]) -> dict[str, Any] | None:
+    """B106 Gate 2: inject success-message + navigation assertion metadata
+    for mutation stages. Parses goal.mutation_evidence + success_criteria for
+    keywords; codegen emits page.waitForURL OR locator visibility assertion.
+    Closes "missing success feedback" + "redirect broken" classes (Explore C
+    estimate: 20-28% of UAT failures combined).
+    """
+    if stage not in {"create", "update", "delete"}:
+        return None
+    haystack = " ".join([
+        str(goal.get("mutation_evidence") or ""),
+        str(goal.get("persistence_check") or ""),
+        str(goal.get("success_criteria") or ""),
+        str(goal.get("title") or ""),
+    ])
+    signals = _extract_success_signals(haystack)
+    if not signals["has_signal"]:
+        return None
+    return {
+        "kind": "post_submit_feedback",
+        "expect_toast_or_status": True,
+        "expect_navigation_to": signals["expect_navigation_to"],
+        "wait_strategy": (
+            "waitForURL when expect_navigation_to is set; else locator visibility"
+        ),
+        "success_selectors": [
+            "[role=status]",
+            "[data-testid*=success]",
+            ".success-banner",
+            ".toast-success",
+            "[class*=Success]",
+        ],
+        "keywords_matched": signals["keywords_matched"],
+    }
+
+
 def _step(
     stage: str,
     goal: dict[str, Any],
@@ -1112,6 +1863,7 @@ def _step(
     contracts: list[dict[str, str]] | None = None,
     decisions: dict[str, dict[str, str]] | None = None,
     decision_refs: list[str] | None = None,
+    actors: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     title = goal["title"]
     mutation_evidence = goal.get("mutation_evidence") or "created resource id, state transition, response envelope, or emitted event from TEST-GOALS"
@@ -1195,7 +1947,7 @@ def _step(
                  "render_initial", "empty_state", "error_state_4xx",
                  "interaction_filter", "interaction_sort", "interaction_paginate"}:
         assertions.extend(_criteria_assertions(goal))
-    return {
+    step = {
         "name": stage,
         "stage": stage,
         "actor": actor_id,
@@ -1204,6 +1956,36 @@ def _step(
         "action": actions[stage],
         "evidence": evidence[stage],
     }
+    # B106 v4.70.0: inject pre-UAT FE form-submit coverage metadata
+    network_assertion = _build_network_assertion(stage, endpoint)
+    if network_assertion:
+        step["network_assertion"] = network_assertion
+        goal.setdefault("_b106_network_assertion_count", 0)
+        goal["_b106_network_assertion_count"] += 1
+    success_assertion = _build_success_assertion(stage, goal)
+    if success_assertion:
+        step["success_assertion"] = success_assertion
+        goal.setdefault("_b106_success_assertion_count", 0)
+        goal["_b106_success_assertion_count"] += 1
+    # B110 v4.71.0: a11y assertion for render-bearing stages
+    a11y_assertion = _build_a11y_assertion(stage, goal)
+    if a11y_assertion:
+        step["a11y_assertion"] = a11y_assertion
+        goal.setdefault("_b110_a11y_assertion_count", 0)
+        goal["_b110_a11y_assertion_count"] += 1
+    # B111 v4.71.1: role-swap metadata for multi-actor goals
+    role_swap = _build_role_swap_assertion(stage, goal, actor_id, actors or [])
+    if role_swap:
+        step["role_swap_assertion"] = role_swap
+        goal.setdefault("_b111_role_swap_count", 0)
+        goal["_b111_role_swap_count"] += 1
+    # B109 v4.71.2: visual fidelity assertion (when goal has design ref)
+    visual = _build_visual_assertion(stage, goal)
+    if visual:
+        step["visual_assertion"] = visual
+        goal.setdefault("_b109_visual_assertion_count", 0)
+        goal["_b109_visual_assertion_count"] += 1
+    return step
 
 
 def _artifact_capture(goal: dict[str, Any]) -> list[dict[str, str]]:
@@ -1230,6 +2012,20 @@ def _goal_spec(
     _contracts = contracts or []
     _decisions = decisions or {}
     decision_refs = _goal_decision_refs(goal, _decisions)
+    # B97 v4.69.0 (issue #200): infer goal_class from emitted stages
+    # when authors omitted the field. Eliminates 85/206 RCRURDR mismatch
+    # BLOCK on PrintwayV3 Phase 8.2 R3.
+    emitted_stages = _stages_for_goal(goal)
+    declared_class = (goal.get("goal_class") or "").strip().lower()
+    if declared_class:
+        effective_goal_class = declared_class
+        _b97_inferred = False
+    else:
+        inferred = _infer_goal_class(emitted_stages)
+        effective_goal_class = inferred
+        _b97_inferred = bool(inferred)
+        if _b97_inferred:
+            goal.setdefault("_b97_goal_class_inferred", inferred)
     return {
         "title": goal["title"],
         "priority": goal.get("priority") or "important",
@@ -1250,7 +2046,7 @@ def _goal_spec(
         "preconditions": _preconditions(goal),
         "decision_refs": decision_refs,
         "steps": [
-            _step(stage, goal, _stage_actor(stage, goal, actors), _contracts, _decisions, decision_refs)
+            _step(stage, goal, _stage_actor(stage, goal, actors), _contracts, _decisions, decision_refs, actors)
             for stage in _stages_for_goal(goal)
         ],
         # G6: artifact_capture reflects goal.artifact_kind
@@ -1264,12 +2060,21 @@ def _goal_spec(
         # test.each(variants). Without this, chain_steps die at the producer.
         "chain_steps": goal.get("chain_steps") or [],
         "enables": goal.get("enables") or [],
-        "goal_class": goal.get("goal_class") or "",
+        # B97 v4.69.0 (issue #200): emit effective goal_class (declared or
+        # inferred). Pre-B97 emitted "" when authors omitted → downstream
+        # validator dispatched to default RCRURDR → false-positive BLOCK.
+        "goal_class": effective_goal_class,
         "cleanup": [
             {"target": fixture["id"], "action": fixture["cleanup"]}
             for fixture in reversed(fixture_dag)
         ],
-        "generator_note": "Generated from phase docs; executable tests must bind TS-XX to this goal and implement these steps. Edge cases + negative specs MUST be rendered as test.each([...]) variants. B65a: chain_steps + enables now persisted for feature_chain goals.",
+        "generator_note": (
+            "Generated from phase docs; executable tests must bind TS-XX to this "
+            "goal and implement these steps. Edge cases + negative specs MUST be "
+            "rendered as test.each([...]) variants. B65a: chain_steps + enables "
+            "now persisted for feature_chain goals."
+            + (f" | B97-inferred goal_class: {effective_goal_class}" if _b97_inferred else "")
+        ),
     }
 
 
@@ -1299,10 +2104,49 @@ def _find_phase_dir(phase: str, explicit: str | None) -> Path:
     raise SystemExit(f"phase is ambiguous: {phase}: {', '.join(p.name for p in matches)}")
 
 
+def _audit_source_assertions(goals: list[dict[str, Any]]) -> dict[str, Any]:
+    """B91 v4.67.0 (issue #197 F-CAI-03): audit goals for empty source
+    assertion fields. Mutation goals require non-empty mutation_evidence +
+    persistence_check; without these, read_after_* stages assert against
+    empty contract → specs cannot verify side effects.
+
+    Returns dict with `count`, `by_field`, `goal_ids` (first 20).
+    Mutation goals only (read-only goals don't need persistence_check).
+    """
+    empty_evidence: list[str] = []
+    empty_persistence: list[str] = []
+    for g in goals:
+        gtype = str(g.get("goal_type") or "").lower()
+        if gtype == "read-only":
+            continue
+        # Mutation-class goals only
+        if not (_needs_lifecycle(g) and gtype in {"mutation", "multi-actor", "workflow", ""}):
+            continue
+        if not _meaningful(g.get("mutation_evidence")):
+            empty_evidence.append(str(g.get("id") or "?"))
+        if not _meaningful(g.get("persistence_check")):
+            empty_persistence.append(str(g.get("id") or "?"))
+    return {
+        "empty_mutation_evidence_count": len(empty_evidence),
+        "empty_persistence_check_count": len(empty_persistence),
+        "empty_mutation_evidence_goals": empty_evidence[:20],
+        "empty_persistence_check_goals": empty_persistence[:20],
+    }
+
+
 def generate(phase_dir: Path, include_readonly: bool = False) -> dict[str, Any]:
-    goals = _parse_goals(phase_dir)
+    # B90 v4.66.1 (issue #197 F-CAI-08): track silently-dropped goals so
+    # caller can warn instead of leaking 6 dropped goals as PrintwayV3
+    # Phase 8.2 did (206 headings → 200 emitted, silent miss).
+    dropped: list[dict[str, str]] = []
+    goals = _parse_goals(phase_dir, dropped_log=dropped)
+    heading_counts = _count_goal_headings(phase_dir)
     contracts = _parse_api_contracts(phase_dir)
     decisions = _parse_context_decisions(phase_dir)
+    # B91 v4.67.0 (issue #197 F-CAI-03): source assertion audit before spec gen
+    source_audit = _audit_source_assertions(goals)
+    # B93 v4.67.2 (issue #197 F-CAI-07): decision coverage audit
+    decision_audit = _decision_coverage(goals, decisions)
     selected = [goal for goal in goals if include_readonly or _needs_lifecycle(goal)]
     specs = {goal["id"]: _goal_spec(goal, contracts, decisions) for goal in selected}
     return {
@@ -1321,6 +2165,88 @@ def generate(phase_dir: Path, include_readonly: bool = False) -> dict[str, Any]:
             "goals_seen": len(goals),
             "goals_emitted": len(specs),
             "include_readonly": include_readonly,
+            # B90 F-CAI-08 diagnostics: raw heading counts + dropped log
+            "heading_counts": heading_counts,
+            "goals_dropped": dropped,
+            "goals_dropped_count": len(dropped),
+            # B91 v4.67.0 (issue #197 F-CAI-03): empty assertion audit
+            "source_assertion_audit": source_audit,
+            # B91 v4.67.0 (issue #197 F-CAI-01 + F-CAI-10): endpoint binding
+            # diagnostics. Counts of fallback paths surfaced per-goal via
+            # `_b91_*` tags; aggregate here for operator warning.
+            "endpoint_binding_audit": {
+                "slug_fallback_total": sum(
+                    g.get("_b91_endpoint_slug_fallback_count", 0)
+                    for g in selected
+                ),
+                "unmatched_total": sum(
+                    g.get("_b91_endpoint_unmatched_count", 0)
+                    for g in selected
+                ),
+                "contracts_empty_fallback_total": sum(
+                    g.get("_b91_endpoint_contracts_empty_count", 0)
+                    for g in selected
+                ),
+            },
+            # B93 v4.67.2 (issue #197 F-CAI-07): decision coverage audit
+            "decision_coverage_audit": decision_audit,
+            # B94 v4.67.3 (issue #197 F-CAI-09): read-only auto-detect count
+            "readonly_autodetected_count": sum(
+                1 for g in selected
+                if g.get("_b94_readonly_autodetected")
+            ),
+            # B97 v4.69.0 (issue #200): goal_class inference count
+            "goal_class_inferred_count": sum(
+                1 for g in selected
+                if g.get("_b97_goal_class_inferred")
+            ),
+            # B106 v4.70.0: pre-UAT FE form-submit coverage audit
+            "form_submit_coverage_audit": {
+                "network_assertion_total": sum(
+                    g.get("_b106_network_assertion_count", 0) for g in selected
+                ),
+                "success_assertion_total": sum(
+                    g.get("_b106_success_assertion_count", 0) for g in selected
+                ),
+                "mutation_goals_with_network_check": sum(
+                    1 for g in selected
+                    if g.get("_b106_network_assertion_count", 0) > 0
+                ),
+                "mutation_goals_with_success_check": sum(
+                    1 for g in selected
+                    if g.get("_b106_success_assertion_count", 0) > 0
+                ),
+            },
+            # B110 v4.71.0: a11y coverage audit
+            "a11y_coverage_audit": {
+                "a11y_assertion_total": sum(
+                    g.get("_b110_a11y_assertion_count", 0) for g in selected
+                ),
+                "goals_with_a11y_check": sum(
+                    1 for g in selected
+                    if g.get("_b110_a11y_assertion_count", 0) > 0
+                ),
+            },
+            # B111 v4.71.1: role-swap coverage audit
+            "role_swap_coverage_audit": {
+                "role_swap_assertion_total": sum(
+                    g.get("_b111_role_swap_count", 0) for g in selected
+                ),
+                "multi_actor_goals_with_swap": sum(
+                    1 for g in selected
+                    if g.get("_b111_role_swap_count", 0) > 0
+                ),
+            },
+            # B109 v4.71.2: visual fidelity coverage audit
+            "visual_coverage_audit": {
+                "visual_assertion_total": sum(
+                    g.get("_b109_visual_assertion_count", 0) for g in selected
+                ),
+                "goals_with_design_ref": sum(
+                    1 for g in selected
+                    if g.get("_b109_visual_assertion_count", 0) > 0
+                ),
+            },
         },
         # G5 Batch 4: root-level fixture DAG from cross-goal dependencies
         "fixture_dag": _root_fixture_dag(selected),
@@ -1359,6 +2285,63 @@ def main() -> int:
     else:
         action = "would write" if args.dry_run else "wrote"
         print(f"{action} {out_path} ({summary['goals_emitted']}/{summary['goals_seen']} lifecycle goals)")
+    # B90 v4.66.1 (issue #197 F-CAI-08): surface silently-dropped goals to
+    # stderr so operator catches the miss instead of shipping with sparse
+    # coverage. Header-count comparison flags drift between TEST-GOALS.md
+    # heading rows and `_parse_goal_block` accepted rows.
+    dropped_count = summary.get("goals_dropped_count", 0)
+    heading_counts = summary.get("heading_counts", {})
+    expected_min = heading_counts.get("split_files", 0) + heading_counts.get("flat_headings", 0)
+    if dropped_count or (expected_min and summary["goals_seen"] < expected_min):
+        print(
+            f"⚠ goal parse drift detected — "
+            f"heading_counts={heading_counts} parsed={summary['goals_seen']} "
+            f"dropped={dropped_count}.",
+            file=sys.stderr,
+        )
+        for d in summary.get("goals_dropped", [])[:10]:
+            print(f"  - source={d.get('source')} reason={d.get('reason')}",
+                  file=sys.stderr)
+    # B91 v4.67.0 (issue #197 F-CAI-03): warn on empty source assertions
+    sa = summary.get("source_assertion_audit", {})
+    if sa.get("empty_mutation_evidence_count") or sa.get("empty_persistence_check_count"):
+        print(
+            f"⚠ source assertion gaps — "
+            f"empty mutation_evidence: {sa.get('empty_mutation_evidence_count')} goals, "
+            f"empty persistence_check: {sa.get('empty_persistence_check_count')} goals. "
+            f"read_after_* stages will assert against empty contract.",
+            file=sys.stderr,
+        )
+        for gid in sa.get("empty_mutation_evidence_goals", [])[:5]:
+            print(f"  - {gid}: empty mutation_evidence", file=sys.stderr)
+        for gid in sa.get("empty_persistence_check_goals", [])[:5]:
+            print(f"  - {gid}: empty persistence_check", file=sys.stderr)
+    # B91 v4.67.0 (issue #197 F-CAI-01 / F-CAI-10): warn on endpoint binding gaps
+    eba = summary.get("endpoint_binding_audit", {})
+    if eba.get("unmatched_total") or eba.get("slug_fallback_total"):
+        print(
+            f"⚠ endpoint binding diagnostics — "
+            f"unmatched={eba.get('unmatched_total')} "
+            f"slug_fallback={eba.get('slug_fallback_total')} "
+            f"contracts_empty_fallback={eba.get('contracts_empty_fallback_total')}. "
+            f"Unmatched stages have endpoint=null (entity-anchor invariant — "
+            f"avoids cross-resource pollution per B91 F-CAI-01).",
+            file=sys.stderr,
+        )
+    # B93 v4.67.2 (issue #197 F-CAI-07): warn when decision coverage below threshold
+    dca = summary.get("decision_coverage_audit", {})
+    if dca.get("total_decisions") and not dca.get("passed", True):
+        print(
+            f"⚠ decision coverage below {dca['threshold']}% threshold — "
+            f"{dca['bound_decisions']}/{dca['total_decisions']} "
+            f"({dca['coverage_pct']}%) of CONTEXT.md decisions bound to goals. "
+            f"{dca.get('unbound_count', 0)} unbound. "
+            f"Advisory only — blueprint AI should add `decision_refs: [...]` "
+            f"frontmatter to each goal or reference D-XX in goal body.",
+            file=sys.stderr,
+        )
+        for d_id in dca.get("unbound", [])[:5]:
+            print(f"  - unbound: {d_id}", file=sys.stderr)
     return 0
 
 

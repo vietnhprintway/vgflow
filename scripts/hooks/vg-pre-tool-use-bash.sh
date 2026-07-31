@@ -789,6 +789,33 @@ case "$depth_check_result" in
   *) emit_block "depth check failed: ${depth_check_result}" ;;
 esac
 
+# B77 v4.63.9 (TodoWrite accumulation gate): user dogfood showed UI growing
+# to 699 items (10 in_progress / 116 pending / 573 completed) across runs
+# because AI was APPENDING new run's tasks instead of REPLACING. The hook
+# now BLOCKS step-active when post-tool-use marked accumulation_suspected.
+# Forces AI to re-call TodoWrite with EXACTLY contract projection_items[].
+accumulation_check_result="$(python3 - "$evidence_path" <<'PY'
+import json, sys
+ev = json.loads(open(sys.argv[1]).read())
+payload = ev.get("payload", {}) if isinstance(ev, dict) else {}
+if payload.get("accumulation_suspected") is True:
+    todo_count = payload.get("todo_count", 0)
+    contract_count = payload.get("contract_projection_count", 0)
+    print(f"accum:{todo_count}:{contract_count}", end="")
+    sys.exit(0)
+print("ok", end="")
+PY
+)"
+case "$accumulation_check_result" in
+  ok) ;;
+  accum:*)
+    todo_n="$(echo "$accumulation_check_result" | cut -d: -f2)"
+    contract_n="$(echo "$accumulation_check_result" | cut -d: -f3)"
+    emit_block "TodoWrite accumulation suspected (todos=${todo_n}, contract=${contract_n}). UI carrying tasks from prior runs. Re-call TodoWrite with EXACTLY the ${contract_n} projection_items[] from .vg/runs/${run_id}/tasklist-contract.json — no items from previous waves/commands. Each TodoWrite call REPLACES the entire prior list (Claude Code semantics)."
+    ;;
+  *) ;;  # other parse errors: ignore (don't block on bloat-check failure)
+esac
+
 # HOTFIX session 2 (2026-05-05) — Codex insight #2: verify TodoWrite items
 # COVER all contract checklists (match=true), not just "TodoWrite happened".
 # Without this, AI could call TodoWrite with a subset of group headers
@@ -1010,15 +1037,76 @@ PY
 )"
 fi
 
+# B96 v4.68.1 — soft-directive mode for tasklist sync gate.
+# Previously: any sync drift → hard block exit 2 → run-complete loop trap.
+# User report (2026-05-21): "Run-complete bị block ở latest_marked_step=5_complete
+# status=pending không refresh. Recover bằng /vg:doctor recovery hoặc
+# vg-orchestrator run-abort --reason 'tasklist gate loop' rồi re-emit run-start".
+# Fix: first N detections emit clear AI directive on stderr + telemetry event
+# but exit 0 (allow tool call to proceed so AI can issue corrective TodoWrite
+# in the SAME bash command pipeline if needed). After threshold, fall back to
+# hard block. Counter resets when sync_check_result=ok next iteration.
+_sync_retry_file=".vg/runs/${run_id}/.tasklist-sync-retry-count"
+_sync_soft_threshold="${VG_TASKLIST_SYNC_SOFT_LIMIT:-2}"
+_sync_retry_count=0
+if [ -f "$_sync_retry_file" ]; then
+  _sync_retry_count=$(cat "$_sync_retry_file" 2>/dev/null || echo 0)
+  case "$_sync_retry_count" in
+    ''|*[!0-9]*) _sync_retry_count=0 ;;
+  esac
+fi
+
+_emit_sync_directive() {
+  local kind="$1" detail="$2"
+  _sync_retry_count=$((_sync_retry_count + 1))
+  mkdir -p "$(dirname "$_sync_retry_file")" 2>/dev/null
+  echo "$_sync_retry_count" > "$_sync_retry_file" 2>/dev/null
+  local instruction
+  case "$kind" in
+    sync_stale)
+      instruction="Tasklist UI stale after mark-step. AI MUST call TodoWrite NOW to mark the latest completed step as 'completed' and next pending step as 'in_progress', then re-run \`vg-orchestrator tasklist-projected --adapter auto\`."
+      ;;
+    sync_status_invalid)
+      instruction="TodoWrite did not mark latest completed step (${detail}). AI MUST call TodoWrite with that step status='completed', preserve all other entries, then re-run \`vg-orchestrator tasklist-projected --adapter auto\`. Do NOT call run-complete yet — refresh evidence first."
+      ;;
+    *)
+      instruction="Tasklist sync gap detected (${detail}). AI MUST refresh TodoWrite + tasklist-projected."
+      ;;
+  esac
+  # Yellow warn color (\033[33m) — softer than orange error. 3-line compact.
+  printf "\033[33mPreToolUse-tasklist: %s (soft directive %d/%d)\033[0m\n→ %s\n→ Hard-block after %d unresolved attempts.\n" \
+    "$kind" "$_sync_retry_count" "$_sync_soft_threshold" "$instruction" "$_sync_soft_threshold" >&2
+  # Telemetry event (best-effort)
+  if [ -n "$command_from_run" ]; then
+    local event_type="${command_from_run/vg:/}.tasklist_sync_directive_emitted"
+    CLAUDE_SESSION_ID="${session_id}" python3 .claude/scripts/vg-orchestrator emit-event \
+      "$event_type" --actor hook --outcome WARN \
+      --payload "{\"run_id\":\"${run_id}\",\"kind\":\"${kind}\",\"attempt\":${_sync_retry_count},\"threshold\":${_sync_soft_threshold}}" \
+      >/dev/null 2>&1 || true
+  fi
+}
+
 case "$tasklist_sync_check_result" in
-  ok) ;;
+  ok)
+    # B96: reset retry counter on clean sync — AI corrected the drift.
+    [ -f "$_sync_retry_file" ] && rm -f "$_sync_retry_file" 2>/dev/null
+    ;;
   sync_stale*)
     detail="${tasklist_sync_check_result#sync_stale|}"
-    emit_block "task UI is stale after latest mark-step (${detail}). Update TodoWrite/update_plan from tasklist-contract.json, then re-run tasklist-projected before continuing."
+    if [ "$_sync_retry_count" -lt "$_sync_soft_threshold" ]; then
+      _emit_sync_directive "sync_stale" "$detail"
+      # Exit 0 — allow tool call. AI's next call should be the corrective TodoWrite.
+      exit 0
+    fi
+    emit_block "task UI is stale after latest mark-step (${detail}). Soft directive ignored ${_sync_retry_count}× — escalating to hard block. Update TodoWrite/update_plan from tasklist-contract.json, then re-run tasklist-projected before continuing."
     ;;
   sync_status_invalid*)
     detail="${tasklist_sync_check_result#sync_status_invalid|}"
-    emit_block "TodoWrite did not mark the latest completed step as completed (${detail}). Re-run TodoWrite with that sub-step completed, next sub-step in_progress, then re-run tasklist-projected."
+    if [ "$_sync_retry_count" -lt "$_sync_soft_threshold" ]; then
+      _emit_sync_directive "sync_status_invalid" "$detail"
+      exit 0
+    fi
+    emit_block "TodoWrite did not mark the latest completed step as completed (${detail}). Soft directive ignored ${_sync_retry_count}× — escalating to hard block. Re-run TodoWrite with that sub-step completed, next sub-step in_progress, then re-run tasklist-projected."
     ;;
   sync_unreadable*)
     detail="${tasklist_sync_check_result#sync_unreadable|}"
@@ -1032,17 +1120,28 @@ esac
 # tasklist-projected. We require evidence mtime > most recent block.handled
 # for gate=PreToolUse-tasklist on this run. Any handled-without-refresh
 # pattern HARD BLOCKS here.
+#
+# B84 v4.64.2 (issue #194 finding #4): exception when contract_sha256 is
+# UNCHANGED. If the projection contract hasn't mutated since the last
+# evidence write, the evidence is semantically still valid even though
+# ev_mtime <= handled_epoch (which can happen when AI re-emits handled
+# from a different gate context but the original TodoWrite projection
+# still satisfies the current contract). Previously this fired on EVERY
+# mark-step → next-bash sequence forcing ~3 extra calls per mark-step,
+# observed ~90 wasted ops per phase in dogfood (RTB 8.1 Wave 0-7).
 events_db_path=".vg/events.db"
+contract_path_for_v4="${contract_path:-}"
 handled_check_result="ok"
 if [ -f "$events_db_path" ]; then
-  handled_check_result="$(VG_RUN_ID="${run_id}" VG_EV_PATH="$evidence_path" VG_DB_PATH="$events_db_path" python3 - <<'PY'
-import os, sqlite3, sys, json
+  handled_check_result="$(VG_RUN_ID="${run_id}" VG_EV_PATH="$evidence_path" VG_DB_PATH="$events_db_path" VG_CONTRACT_PATH="$contract_path_for_v4" python3 - <<'PY'
+import os, sqlite3, sys, json, hashlib
 from pathlib import Path
 from datetime import datetime, timezone
 
 run_id = os.environ["VG_RUN_ID"]
 ev_path = Path(os.environ["VG_EV_PATH"])
 db_path = Path(os.environ["VG_DB_PATH"])
+contract_path = os.environ.get("VG_CONTRACT_PATH", "")
 gate_id = "PreToolUse-tasklist"
 
 if not ev_path.exists() or not db_path.exists():
@@ -1092,10 +1191,29 @@ ev_mtime = ev_path.stat().st_mtime
 # Codex round-4 I-1 fix: drop 1s slack — was inverting safety direction
 # (created 2s bypass window when AI emitted handled then raced to write
 # evidence). Strict ev_mtime > handled_epoch instead.
-if ev_mtime <= handled_epoch:
-    print(f"unresolved|{last_handled_ts}", end="")
+if ev_mtime > handled_epoch:
+    print("ok", end="")
     sys.exit(0)
-print("ok", end="")
+
+# B84 contract-checksum bypass: if evidence's contract_sha256 still matches
+# the current tasklist-contract.json checksum, the projection is semantically
+# valid even though ev_mtime <= handled_epoch. AI did NOT skip TodoWrite —
+# the contract simply hasn't changed since.
+if contract_path and Path(contract_path).exists():
+    try:
+        ev_payload = json.loads(ev_path.read_text(encoding="utf-8")).get("payload", {})
+        evidence_contract_sha = ev_payload.get("contract_sha256", "")
+        current_contract_sha = hashlib.sha256(
+            Path(contract_path).read_bytes()
+        ).hexdigest()
+        if evidence_contract_sha and evidence_contract_sha == current_contract_sha:
+            print("ok", end="")
+            sys.exit(0)
+    except Exception:
+        # Fall through to staleness block if comparison errors
+        pass
+
+print(f"unresolved|{last_handled_ts}", end="")
 PY
 )"
 fi
