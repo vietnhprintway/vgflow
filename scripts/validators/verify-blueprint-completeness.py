@@ -278,6 +278,14 @@ def check_surface_essentials(surfaces: list[dict],
     ).load_module()
     detect = mod.detect_categories
     find_cover = mod.find_covering_goal
+    # Honor the SAME per-phase waiver as the sibling validator (single source
+    # of truth): a phase that legitimately does not introduce a CRUD surface
+    # declares platform_essentials_waiver[<category>] in CONTEXT.md.
+    _parse_waivers = getattr(mod, "parse_platform_waivers", None)
+    waived_keys = set()
+    if _parse_waivers:
+        waived_keys, _ = _parse_waivers(context_text)
+    global_waiver = "*" in waived_keys
 
     findings: list[dict] = []
     detected = detect(specs_text, context_text)
@@ -290,6 +298,9 @@ def check_surface_essentials(surfaces: list[dict],
             if cat not in detected:
                 continue
             for essential in items:
+                if (global_waiver or cat in waived_keys
+                        or f"{cat}.{essential}" in waived_keys):
+                    continue
                 gid = find_cover(essential, goal_pairs)
                 if gid is None:
                     findings.append({
@@ -320,7 +331,8 @@ MUTATION_LAYER_PATTERNS = {
 
 
 def check_mutation_layer_4(goals_text: str,
-                            goals: dict[str, str]) -> list[dict]:
+                            goals: dict[str, str],
+                            context_text: str = "") -> list[dict]:
     """For every goal whose title hints at a mutation, all 4 layers must
     appear somewhere in that goal's section body."""
     findings: list[dict] = []
@@ -329,6 +341,17 @@ def check_mutation_layer_4(goals_text: str,
         r"chỉnh|sửa|cập nhật|xóa|tạo)\b",
         re.IGNORECASE,
     )
+    # False-positive guard (dogfood 2026-07-31): the keyword detector misfires
+    # on backend/WS goals whose titles happen to contain "update"/"post"/
+    # "submit" (e.g. "badge update", "post-grace", "merchant-submit") but which
+    # are NOT UI form mutations and have no 4-layer UI assertions to make. A
+    # phase declares mutation_layer_waiver[G-NN]: <reason> (min 12-char reason)
+    # in CONTEXT.md to exempt such a goal.
+    ml_waiver = set()
+    for _m in re.finditer(
+        r"mutation_layer_waiver\[?G-(\d+)\]?\s*:\s*(\S.{11,})", context_text
+    ):
+        ml_waiver.add(f"G-{_m.group(1).zfill(2)}")
     # Split goals_text into sections by goal heading
     sections: dict[str, str] = {}
     parts = re.split(r"^#+\s+(?:Goal\s+)?G-\d+\b.*?$",
@@ -344,6 +367,8 @@ def check_mutation_layer_4(goals_text: str,
 
     for gid, title in goals.items():
         if not mutation_re.search(title):
+            continue
+        if gid in ml_waiver:
             continue
         body = sections.get(gid, "")
         body_lower = (title + "\n" + body).lower()
@@ -596,7 +621,7 @@ def main(argv: list[str]) -> int:
     findings.extend(check_endpoint_goal_coverage(endpoints, goals))
     findings.extend(check_surface_essentials(
         surfaces, goals, specs_text, context_text))
-    findings.extend(check_mutation_layer_4(test_goals_text, goals))
+    findings.extend(check_mutation_layer_4(test_goals_text, goals, context_text))
     findings.extend(check_state_machine_guards(
         test_goals_text, goals, specs_text))
     findings.extend(check_org_six_dimensions(plan_text))
