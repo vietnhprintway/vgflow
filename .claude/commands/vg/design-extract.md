@@ -125,6 +125,12 @@ mkdir -p "$OUTPUT_DIR"
 REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 NORMALIZER_SCRIPT="${REPO_ROOT}/.claude/scripts/design-normalize.py"
 
+# v4.75.0 — global-only installs have no project-local .claude/scripts copy;
+# fall back to the global harness before failing
+if [ ! -f "$NORMALIZER_SCRIPT" ] && [ -f "$HOME/.vgflow/scripts/design-normalize.py" ]; then
+  NORMALIZER_SCRIPT="$HOME/.vgflow/scripts/design-normalize.py"
+fi
+
 if [ ! -f "$NORMALIZER_SCRIPT" ]; then
   echo "⛔ Normalizer missing: $NORMALIZER_SCRIPT"
   echo "   Run: ./vgflow/install.sh .  (reinstalls scripts)"
@@ -160,7 +166,8 @@ Design Inventory — Phase {SCOPE}
   PenBoard MCP (.penboard/.flow):  {N}   ← Phase 15 D-01 — live workspace via mcp__penboard__*
   Pencil legacy (.xml):      {N}
   Pencil MCP (.pen):         {N}    ← Phase 15 D-01 — encrypted file via mcp__pencil__*
-  Figma files:               {N}
+  Figma MCP (.figma):        {N}    ← v4.75.0 — cloud file via pointer + mcp__figma__*
+  Figma fallback (.fig):     {N}    ← binary; sibling PNG or manual export
   Total: {total}
   → Inventory: {OUTPUT_DIR}/inventory.json
 ```
@@ -173,10 +180,11 @@ For EACH asset in inventory, spawn 1 Haiku agent via Task tool.
 
 **Parallelism:** up to `config.design_assets.max_parallel_haiku` (default 5).
 
-### Phase 15 D-01 — MCP delegation pattern (handler ∈ {pencil_mcp, penboard_mcp})
+### Phase 15 D-01 — MCP delegation pattern (handler ∈ {pencil_mcp, penboard_mcp, figma_mcp})
 
 Pencil `.pen` files are ENCRYPTED (only readable via `mcp__pencil__*`); Penboard
-`.penboard`/`.flow` workspaces are MCP-managed. Python normalizer subprocess
+`.penboard`/`.flow` workspaces are MCP-managed; Figma designs are CLOUD-hosted
+(`.figma` pointer file → `mcp__figma__*`, v4.75.0). Python normalizer subprocess
 **cannot call MCP tools directly** (those are AI-context tools).
 
 For these handlers, Haiku scanner MUST run in **2-step extraction**:
@@ -203,6 +211,20 @@ For these handlers, Haiku scanner MUST run in **2-step extraction**:
   → Save combined as JSON to {OUTPUT_DIR}/.tmp/{slug}.penboard-raw.json
   → Save preview png to {OUTPUT_DIR}/.tmp/{slug}.penboard-preview.png
   ```
+- For `figma_mcp` (v4.75.0 — cloud design via Figma MCP server):
+  ```
+  pointer = Read(asset.path)   # .figma pointer: JSON {"url", "node_ids"?, "file_key"?}
+                               # or plain text — first non-comment line = url
+  # Tool names vary per Figma MCP server version (remote mcp.figma.com vs
+  # desktop Dev Mode) — list mcp__figma__* first, adapt (get_screenshot vs
+  # get_image, etc.). Server needs auth: /mcp → figma → Authenticate.
+  meta = mcp__figma__get_metadata(pointer.url / node_ids)      → node tree
+  png  = mcp__figma__get_screenshot(pointer.url / node_ids)    → visual PNG
+  vars = mcp__figma__get_variable_defs(pointer.url)            → design tokens (optional)
+  → Save {"source_url": pointer.url, "metadata": meta, "variables": vars}
+    as JSON to {OUTPUT_DIR}/.tmp/{slug}.figma-raw.json
+  → Save png to {OUTPUT_DIR}/.tmp/{slug}.figma-screenshot.png
+  ```
 
 **Step B (normalizer subprocess):**
 Call normalizer with same args as other handlers. Python handler reads pre-saved
@@ -228,7 +250,7 @@ Follow exactly. Inject these args:
   OUTPUT_DIR   = "{config.design_assets.output_dir}"
   CAPTURE_STATES = {true|false from --no-states flag}
   NORMALIZER_SCRIPT = "${NORMALIZER_SCRIPT}"  (absolute — orchestrator resolves before Haiku spawn)
-  MCP_DELEGATION = {true if handler ∈ {pencil_mcp, penboard_mcp} else false}
+  MCP_DELEGATION = {true if handler ∈ {pencil_mcp, penboard_mcp, figma_mcp} else false}
 
 The skill will:
   1. If MCP_DELEGATION: run Step A (MCP tool calls + save raw to .tmp/) FIRST
@@ -291,7 +313,7 @@ Aggregate to `{OUTPUT_DIR}/manifest.json`:
       "path": "...",
       "slug": "...",
       "handler": "...",
-      "mcp_handler_used": false,   // Phase 15 D-01 — true for pencil_mcp/penboard_mcp; false for legacy + HTML/PNG
+      "mcp_handler_used": false,   // true for pencil_mcp/penboard_mcp/figma_mcp; false for legacy + HTML/PNG
       "screenshots": [
         "screenshots/{slug}.default.png",
         "screenshots/{slug}.trigger-2-add_new_site.png"

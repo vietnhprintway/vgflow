@@ -45,6 +45,8 @@ FORMAT_HANDLERS = {
     '.pen': 'pencil_mcp',          # encrypted Pencil file via mcp__pencil__*
     '.penboard': 'penboard_mcp',   # PenBoard workspace via mcp__penboard__*
     '.flow': 'penboard_mcp',       # PenBoard flow file via mcp__penboard__*
+    # v4.75.0 — Figma cloud design via mcp__figma__* (pointer file, not .fig binary)
+    '.figma': 'figma_mcp',         # pointer file (JSON or plain URL) → Figma MCP server
 }
 
 
@@ -677,6 +679,184 @@ def _convert_penboard_mcp_to_structural(raw: dict, source_path: Path) -> dict:
     }
 
 
+def _read_figma_pointer(input_path: Path) -> dict:
+    """Parse a .figma pointer file → {'url': ..., 'node_ids': [...], 'file_key': ...}.
+
+    Accepts JSON object, or plain text whose first non-comment line is the URL.
+    """
+    try:
+        text = input_path.read_text(encoding='utf-8', errors='ignore').strip()
+    except OSError:
+        return {}
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            return data
+    except json.JSONDecodeError:
+        pass
+    for line in text.splitlines():
+        line = line.strip()
+        if line and not line.startswith('#'):
+            return {'url': line}
+    return {}
+
+
+def handler_figma_mcp(input_path: Path, output_dir: Path, slug: str, **kwargs) -> dict:
+    """Figma .figma pointer → MCP-extracted structural via mcp__figma__* (v4.75.0).
+
+    Figma designs live in the cloud — there is no readable local design file
+    (.fig binaries stay on figma_fallback). A `.figma` asset is a small POINTER
+    file referencing the cloud file:
+
+      {"url": "https://www.figma.com/design/<fileKey>/<name>?node-id=1-2",
+       "node_ids": ["1:2"],        # optional — default: node from url / full page
+       "file_key": "<fileKey>"}    # optional — derivable from url
+
+    Plain text also accepted: first non-comment line = url.
+
+    DELEGATION CONVENTION (parallel to handler_pencil_mcp):
+    The AI orchestrator (Haiku scanner in /vg:design-extract Layer 2) MUST call
+    Figma MCP tools BEFORE invoking this normalizer:
+      - mcp__figma__get_metadata(url|node)       → node tree (frames/layers/bbox)
+      - mcp__figma__get_screenshot(url|node)     → visual PNG
+      - mcp__figma__get_variable_defs(url|node)  → design tokens (optional)
+    (exact tool names vary per Figma MCP server version — remote vs desktop;
+     agent lists mcp__figma__* and adapts)
+    Save raw outputs to:
+      {output_dir}/.tmp/{slug}.figma-raw.json    # {"source_url", "metadata", "variables"}
+      {output_dir}/.tmp/{slug}.figma-screenshot.png
+
+    This handler then converts raw → structural-json.v1.json + copies screenshot.
+    See commands/vg/design-extract.md Layer 2 MCP delegation pattern.
+    """
+    refs_dir = output_dir / 'refs'
+    screenshots_dir = output_dir / 'screenshots'
+    tmp_dir = output_dir / '.tmp'
+    refs_dir.mkdir(parents=True, exist_ok=True)
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    pointer = _read_figma_pointer(input_path)
+    source_url = pointer.get('url')
+
+    raw_path = tmp_dir / f'{slug}.figma-raw.json'
+    screenshot_src = tmp_dir / f'{slug}.figma-screenshot.png'
+
+    if not raw_path.exists():
+        return {
+            'slug': slug, 'handler': 'figma_mcp',
+            'screenshots': [], 'structural': None, 'interactions': None,
+            'mcp_handler_used': True,
+            'error': (
+                f'Figma MCP raw output not found at {raw_path}. AI orchestrator '
+                f'must call mcp__figma__* tools first and save outputs to .tmp/. '
+                f'See commands/vg/design-extract.md Layer 2 MCP delegation pattern.'
+            ),
+        }
+
+    try:
+        raw = json.loads(raw_path.read_text(encoding='utf-8'))
+    except json.JSONDecodeError as e:
+        return {
+            'slug': slug, 'handler': 'figma_mcp',
+            'screenshots': [], 'structural': None, 'interactions': None,
+            'mcp_handler_used': True,
+            'error': f'Invalid Figma MCP raw JSON ({raw_path}): {e}',
+        }
+
+    structural = _convert_figma_mcp_to_structural(raw, input_path,
+                                                  source_url=raw.get('source_url') or source_url)
+    structural_path = refs_dir / f'{slug}.structural.json'
+    structural_path.write_text(json.dumps(structural, indent=2), encoding='utf-8')
+
+    screenshots = []
+    if screenshot_src.exists():
+        screenshot_dst = screenshots_dir / f'{slug}.default.png'
+        shutil.copy(screenshot_src, screenshot_dst)
+        screenshots.append(str(screenshot_dst.relative_to(output_dir)))
+
+    result = {
+        'slug': slug, 'handler': 'figma_mcp',
+        'screenshots': screenshots,
+        'structural': str(structural_path.relative_to(output_dir)),
+        'interactions': None,
+        'mcp_handler_used': True,
+    }
+    if source_url:
+        result['source_url'] = source_url
+    if structural.get('warning'):
+        result['warning'] = structural['warning']
+    return result
+
+
+def _convert_figma_mcp_to_structural(raw: dict, source_path: Path,
+                                     source_url: Optional[str] = None) -> dict:
+    """Convert mcp__figma__get_metadata output → structural-json.v1.json.
+
+    Figma node format (REST-API-shaped dicts):
+      {"id": "1:2", "name": "Header", "type": "FRAME|TEXT|COMPONENT|INSTANCE",
+       "absoluteBoundingBox": {"x": N, "y": N, "width": N, "height": N},
+       "characters": "text content", "children": [...]}
+
+    Some server versions return metadata as a compact XML STRING instead of a
+    dict tree — preserved raw in root.props.metadata_xml with a warning.
+    """
+    def convert_node(n: dict) -> dict:
+        node = {
+            'tag': str(n.get('type', 'unknown')).lower(),
+            'id': n.get('id'),
+            'classes': [],
+            'role': None,
+            'text': n.get('characters') or None,
+            'children': [convert_node(c) for c in n.get('children', []) if isinstance(c, dict)],
+        }
+        if n.get('name'):
+            node['name'] = n['name']
+        bbox = n.get('absoluteBoundingBox') or n.get('absoluteRenderBounds')
+        if isinstance(bbox, dict):
+            node['bbox'] = {'x': bbox.get('x', 0), 'y': bbox.get('y', 0),
+                            'w': bbox.get('width', 0), 'h': bbox.get('height', 0)}
+        elif any(k in n for k in ('x', 'y', 'width', 'height')):
+            node['bbox'] = {'x': n.get('x', 0), 'y': n.get('y', 0),
+                            'w': n.get('width', 0), 'h': n.get('height', 0)}
+        style_keys = ('fills', 'strokes', 'cornerRadius', 'opacity', 'fontSize',
+                      'fontName', 'layoutMode', 'componentId')
+        style = {k: n[k] for k in style_keys if k in n}
+        if style:
+            node['style'] = style
+        return node
+
+    meta = raw.get('metadata') or raw.get('document') or raw.get('root') or raw
+    if isinstance(meta, list):
+        meta = {'type': 'document', 'children': meta}
+
+    result = {
+        'format_version': '1.0',
+        'source_format': 'figma-mcp',
+        'extracted_at': datetime.now(timezone.utc).isoformat(),
+        'source_path': str(source_path),
+    }
+    if source_url:
+        result['source_url'] = source_url
+
+    if isinstance(meta, str):
+        result['root'] = {
+            'tag': 'document', 'id': None, 'classes': [], 'role': None,
+            'text': None, 'children': [],
+            'props': {'metadata_xml': meta},
+        }
+        result['warning'] = (
+            'Figma metadata was a string (XML) — preserved raw in '
+            'root.props.metadata_xml; downstream consumers read it as-is.'
+        )
+    else:
+        result['root'] = convert_node(meta)
+
+    if raw.get('variables'):
+        result['variables'] = raw['variables']
+    return result
+
+
 def handler_figma_fallback(input_path: Path, output_dir: Path, slug: str, **kwargs) -> dict:
     """Figma .fig → user must export manually (no MCP detection at this layer).
 
@@ -701,7 +881,8 @@ def handler_figma_fallback(input_path: Path, output_dir: Path, slug: str, **kwar
         f'Figma source: {input_path}\n\n'
         f'To provide visual reference for AI:\n'
         f'  1. Open Figma → select frame → Export → PNG (2x) → save next to .fig as "{input_path.stem}.png"\n'
-        f'  2. OR use Figma MCP server from Claude directly (if configured)\n',
+        f'  2. OR create a "{input_path.stem}.figma" pointer file (JSON {{"url": "https://www.figma.com/design/..."}}\n'
+        f'     or plain URL line) → figma_mcp handler extracts via mcp__figma__* (needs Figma MCP server)\n',
         encoding='utf-8',
     )
 
@@ -735,6 +916,7 @@ HANDLER_MAP = {
     'penboard_mcp': handler_penboard_mcp,          # Phase 15 D-01 — .penboard/.flow via mcp__penboard__*
     'pencil_xml': handler_pencil_xml,              # legacy .xml parser
     'pencil_mcp': handler_pencil_mcp,              # Phase 15 D-01 — .pen via mcp__pencil__*
+    'figma_mcp': handler_figma_mcp,                # v4.75.0 — .figma pointer via mcp__figma__*
     'figma_fallback': handler_figma_fallback,
     'unknown': handler_unknown,
 }

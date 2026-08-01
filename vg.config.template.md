@@ -612,7 +612,8 @@ design_assets:
     - "Internal Demand/Advertiser Dashboard/*.html"
     - "Internal Demand/Admin/*.html"
     # - "designs/*.png"                                  # raw mockup images
-    # - "designs/*.fig"                                  # Figma exports
+    # - "designs/*.fig"                                  # Figma exports (binary fallback)
+    # - "designs/*.figma"                                # Figma cloud pointers (JSON/URL → mcp__figma__*, v4.75.0)
     # - "D:/Workspace/Messi/Code/PenBoard/demo-app.pb"  # PenBoard cross-project ref
   # Per-format handler (auto-detected by extension, override here if needed)
   handlers:
@@ -622,7 +623,8 @@ design_assets:
     jpg:  passthrough
     jpeg: passthrough
     webp: passthrough
-    fig:  figma_fallback        # MCP if available, else user export manually
+    fig:  figma_fallback        # .fig binary — sibling PNG or user export manually
+    figma: figma_mcp            # v4.75.0 — pointer file (JSON {"url": ...} or plain URL) → mcp__figma__*
     pb:   penboard_render       # PenBoard JSON file legacy parser
     penboard: penboard_mcp      # PenBoard live workspace via mcp__penboard__* (Phase 15 D-01)
     flow: penboard_mcp          # PenBoard flow file via MCP
@@ -646,6 +648,13 @@ mcp_servers:
     tools_namespace: "mcp__pencil__"        # all tools start with this prefix
     timeout_sec: 30                         # per-tool timeout
     # command: <harness-resolved>           # MCP command resolved by Claude Code harness
+  figma:
+    enabled: false                          # set true once project has .figma pointer sources (v4.75.0)
+    tools_namespace: "mcp__figma__"
+    timeout_sec: 60                         # cloud roundtrip — slower than local servers
+    # Remote server (recommended): claude mcp add -s user --transport http figma https://mcp.figma.com/mcp
+    #   then authenticate: /mcp → figma → Authenticate (OAuth)
+    # Desktop alternative: Figma app → Dev Mode → enable MCP server → http://127.0.0.1:3845/mcp
   penboard:
     enabled: false                          # set true once project has .penboard/.flow sources
     command: "node D:/Workspace/Messi/Code/PenBoard/dist/mcp-server.cjs"
