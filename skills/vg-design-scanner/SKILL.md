@@ -13,13 +13,59 @@ You are a scanner agent spawned by `/vg:design-extract`. Your ONLY job: normaliz
 ```
 ASSET_PATH        = "{absolute path to design file}"
 SLUG              = "{filesystem-safe slug}"
-HANDLER           = "playwright_render | passthrough | penboard_render | pencil_xml | figma_fallback"
+HANDLER           = "playwright_render | passthrough | penboard_render | pencil_xml | figma_fallback | pencil_mcp | penboard_mcp | figma_mcp"
 OUTPUT_DIR        = "{absolute output directory, e.g. .vg/design-normalized}"
 CAPTURE_STATES    = {true|false}
 NORMALIZER_SCRIPT = "{absolute path to design-normalize.py}"
+MCP_DELEGATION    = {true if HANDLER ∈ {pencil_mcp, penboard_mcp, figma_mcp} else false}
 ```
 
 ## WORKFLOW — FOLLOW EXACTLY
+
+### STEP 0: MCP extraction (ONLY when MCP_DELEGATION = true)
+
+The Python normalizer CANNOT call MCP tools (AI-context only). YOU extract raw
+data via MCP first, save to `{OUTPUT_DIR}/.tmp/`, THEN run the normalizer
+(Step B reads the pre-saved raw).
+
+**HANDLER == "pencil_mcp"** (`.pen` encrypted — never Read/Grep the file):
+```
+mcp__pencil__open_document(ASSET_PATH)
+state = mcp__pencil__get_editor_state
+nodes = mcp__pencil__batch_get(<root pattern>)
+boxes = mcp__pencil__export_nodes(state.selectedNodeIds or all)
+png   = mcp__pencil__get_screenshot
+→ Save combined JSON  → {OUTPUT_DIR}/.tmp/{SLUG}.pencil-raw.json
+→ Save png            → {OUTPUT_DIR}/.tmp/{SLUG}.pencil-screenshot.png
+```
+
+**HANDLER == "penboard_mcp"** (`.penboard`/`.flow` workspace):
+```
+flows     = mcp__penboard__list_flows
+flow_data = [mcp__penboard__read_flow(f.name) for f in flows]
+docs      = [mcp__penboard__read_doc(...) for each doc id]
+entities  = mcp__penboard__manage_entities({operation: 'list'})
+conns     = mcp__penboard__manage_connections({operation: 'list'})
+preview   = mcp__penboard__generate_preview(...)
+→ Save combined JSON  → {OUTPUT_DIR}/.tmp/{SLUG}.penboard-raw.json
+→ Save preview png    → {OUTPUT_DIR}/.tmp/{SLUG}.penboard-preview.png
+```
+
+**HANDLER == "figma_mcp"** (`.figma` pointer file → cloud design, v4.75.0):
+```
+pointer = Read(ASSET_PATH)   # JSON {"url", "node_ids"?, "file_key"?} or plain URL line
+# Tool names vary per Figma MCP server version (remote vs desktop) —
+# list mcp__figma__* first, adapt (get_screenshot vs get_image, etc.)
+meta = mcp__figma__get_metadata(pointer.url / node_ids)
+png  = mcp__figma__get_screenshot(pointer.url / node_ids)
+vars = mcp__figma__get_variable_defs(pointer.url)          # optional
+→ Save {"source_url": pointer.url, "metadata": meta, "variables": vars}
+  as JSON → {OUTPUT_DIR}/.tmp/{SLUG}.figma-raw.json
+→ Save png → {OUTPUT_DIR}/.tmp/{SLUG}.figma-screenshot.png
+```
+
+If MCP tools unavailable/unauthenticated → record error in scan.json, exit
+gracefully (do NOT fabricate raw files).
 
 ### STEP 1: Run normalizer
 
@@ -81,6 +127,14 @@ Read `refs/{SLUG}.structural.json`:
 - Identify special node types: frame, text, input, button (based on `type` field)
 - Check `connections` for page-to-page transitions
 - Check `dataEntities` for data bindings
+
+**IF HANDLER in (pencil_mcp, penboard_mcp, figma_mcp):**
+
+Read `refs/{SLUG}.structural.json` (structural-json.v1):
+- Count nodes by tag (frame/text/component/…)
+- List top-level frames/pages with name + bbox
+- figma_mcp: note `source_url` + whether `variables` (design tokens) present
+- penboard_mcp: also read `refs/{SLUG}.interactions.md` if present (data-flow edges)
 
 **IF HANDLER in (passthrough, pencil_xml, figma_fallback):**
 - Minimal scan: record screenshot path + any warning from normalizer

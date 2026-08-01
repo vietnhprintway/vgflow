@@ -1,3 +1,30 @@
+# v4.75.0 — figma_mcp design-extract handler
+
+`/vg:design-extract` gets a first-class Figma lane, modeled on the
+`pencil_mcp` MCP-delegation pattern (Phase 15 D-01).
+
+- **`.figma` pointer files** — Figma designs are cloud-hosted; the asset is a
+  small pointer file (JSON `{"url", "node_ids"?, "file_key"?}` or plain URL
+  line). `.fig` binaries stay on `figma_fallback`.
+- **`handler_figma_mcp`** (design-normalize.py) — reads orchestrator-saved
+  `.tmp/{slug}.figma-raw.json` + screenshot, converts Figma REST-shaped node
+  trees (absoluteBoundingBox/characters/children) → `structural-json.v1.json`;
+  preserves XML-string metadata raw (some server versions) with warning;
+  carries `source_url` + `variables` (design tokens).
+- **Step A delegation** (design-extract.md + vg-design-scanner SKILL, Claude +
+  Codex mirrors) — scanner agent calls `mcp__figma__get_metadata` /
+  `get_screenshot` / `get_variable_defs` before the normalizer subprocess;
+  tool-name drift across server versions (remote vs desktop) handled by
+  listing `mcp__figma__*` first.
+- **vg-design-scanner SKILL gained the missing STEP 0** — the MCP-extraction
+  step for pencil_mcp/penboard_mcp was documented only in design-extract.md's
+  prompt; now the skill itself carries it (fixes doc drift), incl. figma_mcp.
+- **NORMALIZER_SCRIPT global fallback** — global-only installs (no project
+  `.claude/scripts/` copy) now fall back to `~/.vgflow/scripts/` instead of
+  hard-failing.
+- **vg.config.template.md** — `figma: figma_mcp` handler mapping +
+  `mcp_servers.figma` block (remote mcp.figma.com setup + desktop alternative).
+
 # Changelog
 
 ## v4.63.7 — B75: close issue #191 remaining 4 defects (8/8 complete)
